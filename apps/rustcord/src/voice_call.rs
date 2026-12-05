@@ -1075,6 +1075,7 @@ impl RustCord {
     /// voice isolation and disconnect. Returns true if it drew something.
     pub fn voice_panel(&mut self, ui: &mut Ui, t: &Theme) -> bool {
         let Some(v) = self.voice.as_ref() else { return false };
+        ui.spacing_mut().item_spacing.y = 0.0;
         let (connected, ping, stats_open) = (v.connected, v.ping, v.stats_open);
         let rejoining = v.rejoin.is_some() || v.attempt > 0 && !connected;
         let channel = self.store.channels.get(&v.channel).map(crate::store::Store::channel_label).unwrap_or_default();
@@ -1147,7 +1148,7 @@ impl RustCord {
         }
         // Discord's row of call buttons under it: camera, Share Your Screen and the
         // Soundboard (Activities aren't in RustCord, so they aren't shown).
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
         let w = (row.width() - 16.0) / 3.0;
         let cam = Rect::from_min_size(row.min, vec2(w, 32.0));
@@ -1217,7 +1218,7 @@ impl RustCord {
         let area = egui::Area::new(egui::Id::new("voice_stats"))
             .order(Order::Foreground)
             .pivot(Align2::LEFT_BOTTOM)
-            .fixed_pos(pos2(panel.left() - 6.0, panel.top() - 14.0))
+            .fixed_pos(pos2(panel.left() - 8.0, panel.top() - 16.0))
             .sized_off_screen(ctx)
             .show(ctx, |ui| {
                 Frame::none()

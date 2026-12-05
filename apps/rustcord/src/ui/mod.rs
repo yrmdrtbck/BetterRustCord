@@ -500,7 +500,7 @@ impl RustCord {
     /// The floating user panel's height (Discord's --custom-app-panels-height):
     /// the 56 px account row inside a 1 px border, plus "Voice Connected" in a call.
     pub fn user_panel_height(&self) -> f32 {
-        let voice = if self.voice.is_some() { 88.0 } else { 0.0 };
+        let voice = if self.voice.is_some() { 100.0 } else { 0.0 };
         58.0 + voice + self.spotify_panel_height()
     }
 
@@ -532,22 +532,35 @@ impl RustCord {
                 if !paint_theme_surface(ctx, ui.painter(), rect, 8.0, surface::PANEL, &t) {
                     ui.painter().rect_filled(rect, 8.0, t.bg_secondary_alt);
                 }
-                ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0_f32, t.border_subtle));
                 let account = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 58.0), rect.max);
                 // Top down: the Spotify controller, the call, your account.
                 let spotify_h = self.spotify_panel_height();
+                let stacked = in_voice || spotify_h > 0.0;
                 if spotify_h > 0.0 {
                     let area = Rect::from_min_size(rect.min, vec2(rect.width(), spotify_h));
                     self.spotify_panel_ui(ui, area, &t);
-                    ui.painter().hline(rect.x_range(), area.bottom(), Stroke::new(1.0_f32, t.border_subtle));
                 }
                 if in_voice {
-                    let top = Rect::from_min_max(pos2(rect.left() + 6.0, rect.top() + spotify_h + 6.0), pos2(rect.right() - 6.0, account.top()));
+                    // Symmetric 8 px padding around the 44 px status/channel row,
+                    // 8 px gap, and 32 px action-button row (= 100 px total).
+                    let top = Rect::from_min_max(
+                        pos2(rect.left() + 8.0, rect.top() + spotify_h + 8.0),
+                        pos2(rect.right() - 8.0, account.top() - 8.0),
+                    );
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(top).layout(egui::Layout::top_down(egui::Align::Min)));
+                    child.spacing_mut().item_spacing.y = 0.0;
                     self.voice_panel(&mut child, &t);
+                }
+                self.user_panel(ui, account, stacked, &t);
+                // Paint section dividers and outer border last so an account
+                // nameplate never covers the 1 px seam or card border.
+                if spotify_h > 0.0 {
+                    ui.painter().hline(rect.x_range(), rect.top() + spotify_h, Stroke::new(1.0_f32, t.border_subtle));
+                }
+                if in_voice {
                     ui.painter().hline(rect.x_range(), account.top(), Stroke::new(1.0_f32, t.border_subtle));
                 }
-                self.user_panel(ui, account, &t);
+                ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0_f32, t.border_subtle));
                 gray_text(ui, false);
             });
     }
@@ -1378,13 +1391,13 @@ pub enum Plate {
 /// masks and pictures inside rounded rows.
 fn strip_mesh(
     rect: Rect,
-    rounding: f32,
+    rounding: egui::Rounding,
     xs: &[f32],
     color_at: impl Fn(f32) -> Color32,
     texture: Option<(egui::TextureId, Rect, Rect)>,
 ) -> egui::Mesh {
     let mut outline = Vec::new();
-    egui::epaint::tessellator::path::rounded_rectangle(&mut outline, rect, egui::Rounding::same(rounding));
+    egui::epaint::tessellator::path::rounded_rectangle(&mut outline, rect, rounding);
     let mut mesh = match texture {
         Some((id, ..)) => egui::Mesh::with_texture(id),
         None => egui::Mesh::default(),
@@ -1443,7 +1456,7 @@ fn strip_mesh(
 /// fitted to the row's height on the right at the placement's opacity. In
 /// lists the whole plate is faded to 30 % behind the name (`name_right`) and
 /// comes in fully 50 px after it.
-pub fn paint_nameplate(ui: &Ui, rect: Rect, rounding: f32, user: &discord::model::User, place: Plate, hovered: bool, selected: bool, name_right: Option<f32>) {
+pub fn paint_nameplate(ui: &Ui, rect: Rect, rounding: impl Into<egui::Rounding>, user: &discord::model::User, place: Plate, hovered: bool, selected: bool, name_right: Option<f32>) {
     for s in nameplate_shapes(ui, rect, rounding, user, place, hovered, selected, name_right) {
         ui.painter().add(s);
     }
@@ -1451,7 +1464,8 @@ pub fn paint_nameplate(ui: &Ui, rect: Rect, rounding: f32, user: &discord::model
 
 /// [`paint_nameplate`]'s shapes, for rows that know where their name ends
 /// only after drawing it (put them in a slot reserved beforehand).
-pub fn nameplate_shapes(ui: &Ui, rect: Rect, rounding: f32, user: &discord::model::User, place: Plate, hovered: bool, selected: bool, name_right: Option<f32>) -> Vec<egui::Shape> {
+pub fn nameplate_shapes(ui: &Ui, rect: Rect, rounding: impl Into<egui::Rounding>, user: &discord::model::User, place: Plate, hovered: bool, selected: bool, name_right: Option<f32>) -> Vec<egui::Shape> {
+    let rounding = rounding.into();
     let mut out = Vec::new();
     let Some(url) = user.nameplate_url() else { return out };
     if !ui.is_rect_visible(rect) {

@@ -1924,7 +1924,7 @@ impl RustCord {
     /// Discord's (`row` is the 58 px row including the panel's border): avatar
     /// + name button on the left, mic / headphones split buttons and the gear on
     /// the right, all over your nameplate.
-    pub(crate) fn user_panel(&mut self, ui: &mut Ui, row: Rect, t: &Theme) {
+    pub(crate) fn user_panel(&mut self, ui: &mut Ui, row: Rect, stacked: bool, t: &Theme) {
         let me = self.store.me.clone();
         let (name, avatar) = match &me {
             Some(me) => (me.display_name().to_string(), Some(me.avatar_or_default(64))),
@@ -1954,7 +1954,12 @@ impl RustCord {
         let palette = me.as_ref().and_then(|m| m.nameplate_color()).map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
         let plated = me.as_ref().is_some_and(|m| m.nameplate_url().is_some());
         if let Some(me) = &me {
-            super::paint_nameplate(ui, row, 8.0, me, super::Plate::Account, resp.hovered(), false, None);
+            let rounding = if stacked {
+                egui::Rounding { nw: 0.0, ne: 0.0, sw: 8.0, se: 8.0 }
+            } else {
+                egui::Rounding::same(8.0)
+            };
+            super::paint_nameplate(ui, row, rounding, me, super::Plate::Account, resp.hovered(), false, None);
         }
         // Hover: the nameplate's colour at 20 % over a plate, else Discord's mod overlay.
         let plate_hover = palette.map(|c| crate::style::rgba(c.r(), c.g(), c.b(), 0x33));
