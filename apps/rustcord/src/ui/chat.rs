@@ -2423,8 +2423,39 @@ impl RustCord {
     }
 
     /// The message's server (history messages don't say; their channel does).
-    fn guild_of(&self, m: &Message) -> Option<Id> {
+    pub(super) fn guild_of(&self, m: &Message) -> Option<Id> {
         m.guild_id.or_else(|| self.store.channels.get(&m.channel_id).and_then(|c| c.guild_id))
+    }
+
+    /// Effective avatar URI for `m`'s author in `guild`: prefers live
+    /// `store.members` over the frozen `m.member` snapshot (so live
+    /// `GUILD_MEMBER_UPDATE` / profile changes take effect immediately),
+    /// unless `m` is a webhook message.
+    pub(super) fn message_avatar_uri(&self, m: &Message, guild: Option<Id>, size: u32, playing: bool) -> String {
+        if m.webhook_id.is_some() {
+            return super::avatar_uri(&m.author, size, playing);
+        }
+        let explicit = if self.store.member_info(guild, m.author.id).is_some() {
+            None
+        } else {
+            m.member.as_ref().and_then(|mem| mem.avatar.as_deref())
+        };
+        self.avatar_uri_with(&m.author, guild, explicit, size, playing)
+    }
+
+    /// Effective avatar decoration URI for `m`'s author in `guild`: prefers
+    /// live `store.members` over the frozen `m.member` snapshot, unless `m` is
+    /// a webhook message.
+    pub(super) fn message_decoration_uri(&self, m: &Message, guild: Option<Id>, playing: bool) -> Option<String> {
+        if m.webhook_id.is_some() {
+            return super::decoration_uri(&m.author, playing);
+        }
+        let explicit = if self.store.member_info(guild, m.author.id).is_some() {
+            None
+        } else {
+            m.member.as_ref().and_then(|mem| mem.avatar_decoration_data.as_ref())
+        };
+        self.decoration_uri_in(&m.author, guild, explicit, playing)
     }
 
     /// The author's roles here: from the message, else what RustCord knows of them.
@@ -2552,7 +2583,7 @@ impl RustCord {
                     return;
                 }
                 if resp.hovered() {
-                    self.profiles_wanted.borrow_mut().push((m.author.id, m.guild_id));
+                    self.profiles_wanted.borrow_mut().push((m.author.id, self.guild_of(m)));
                 }
                 if resp.clicked() {
                     let at = resp.interact_pointer_pos().unwrap_or(resp.rect.right_top());
@@ -2567,7 +2598,7 @@ impl RustCord {
             } else {
                 if super::COMPACT_AVATARS.load(std::sync::atomic::Ordering::Relaxed) {
                     let (rect, resp) = ui.allocate_exact_size(vec2(16.0, line), Sense::click());
-                    paint_avatar(ui, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), Some(m.author.avatar_or_default(32)), m.display_name());
+                    paint_avatar(ui, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), Some(self.message_avatar_uri(m, self.guild_of(m), 32, false)), m.display_name());
                     open_profile(&resp.on_hover_cursor(CursorIcon::PointingHand), actions);
                 }
                 let name_font = self.author_font(m, crate::style::medium(text_px()));
@@ -2630,7 +2661,7 @@ impl RustCord {
                 match referenced {
                     Some(r) => {
                         let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                        paint_avatar(ui, rect, Some(r.author.avatar_or_default(32)), r.display_name());
+                        paint_avatar(ui, rect, Some(self.message_avatar_uri(r, self.guild_of(m), 32, false)), r.display_name());
                         // "@name" only when the reply pinged its author, like Discord.
                         let pinged = m.mentions.iter().any(|u| u.id == r.author.id);
                         let rname = self.author_name(r);
@@ -2708,7 +2739,7 @@ impl RustCord {
                 }
                 // Hovering a name / avatar fetches the profile ahead of the click.
                 if resp.hovered() {
-                    self.profiles_wanted.borrow_mut().push((m.author.id, m.guild_id));
+                    self.profiles_wanted.borrow_mut().push((m.author.id, self.guild_of(m)));
                 }
                 if resp.clicked() {
                     let at = resp.interact_pointer_pos().unwrap_or(resp.rect.right_top());
@@ -2731,8 +2762,9 @@ impl RustCord {
                 // known until it's laid out).
                 let frame = ui.ctx().cumulative_pass_nr();
                 let playing = ui.data(|d| d.get_temp::<(Id, u64)>(egui::Id::new("chat_hover_msg"))).is_some_and(|(id, f)| id == m.id && f + 2 >= frame);
-                paint_avatar(ui, rect, Some(super::avatar_uri(&m.author, 80, playing)), m.display_name());
-                if let Some(deco) = super::decoration_uri(&m.author, playing) {
+                let gid = self.guild_of(m);
+                paint_avatar(ui, rect, Some(self.message_avatar_uri(m, gid, 80, playing)), m.display_name());
+                if let Some(deco) = self.message_decoration_uri(m, gid, playing) {
                     egui::Image::new(deco).paint_at(ui, rect.expand(rect.width() * 0.1));
                 }
                 open_profile(&resp.on_hover_cursor(CursorIcon::PointingHand), actions);

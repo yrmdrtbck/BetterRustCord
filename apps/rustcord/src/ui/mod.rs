@@ -899,18 +899,58 @@ pub fn avatar_uri(user: &discord::model::User, size: u32, playing: bool) -> Stri
     }
 }
 
-/// A user's avatar decoration (frame): Discord's animated PNG while `playing`
-/// (played by the animation player), the still otherwise or while it loads.
-pub fn decoration_uri(user: &discord::model::User, playing: bool) -> Option<String> {
-    let d = user.avatar_decoration_data.as_ref().filter(|d| !d.asset.is_empty())?;
-    let still = format!("https://cdn.discordapp.com/avatar-decoration-presets/{}.png?size=96&passthrough=false", d.asset);
-    if playing && animating() && d.asset.starts_with("a_") {
-        let moving = format!("https://cdn.discordapp.com/avatar-decoration-presets/{}.png?size=96&passthrough=true", d.asset);
+/// Guild-aware avatar URI: uses the per-server avatar CDN URL when both `guild`
+/// and a non-empty `member_avatar` hash are present, else falls back to [`avatar_uri`].
+pub fn avatar_uri_with(
+    user: &discord::model::User,
+    guild: Option<discord::model::Id>,
+    member_avatar: Option<&str>,
+    size: u32,
+    playing: bool,
+) -> String {
+    if let (Some(g), Some(h)) = (guild, member_avatar.filter(|h| !h.is_empty())) {
+        return if playing && h.starts_with("a_") {
+            anim(&discord::model::guild_avatar_url(g, user.id, h, size, true))
+        } else {
+            discord::model::guild_avatar_url(g, user.id, h, size, false)
+        };
+    }
+    avatar_uri(user, size, playing)
+}
+
+/// Avatar decoration (frame) URI from a specific [`discord::model::AvatarDecoration`]:
+/// Discord's animated PNG while `playing` (played by the animation player), the still
+/// otherwise or while it loads.
+pub fn decoration_asset_uri(deco: &discord::model::AvatarDecoration, playing: bool) -> Option<String> {
+    if deco.asset.is_empty() {
+        return None;
+    }
+    let still = format!("https://cdn.discordapp.com/avatar-decoration-presets/{}.png?size=96&passthrough=false", deco.asset);
+    if playing && animating() && deco.asset.starts_with("a_") {
+        let moving = format!("https://cdn.discordapp.com/avatar-decoration-presets/{}.png?size=96&passthrough=true", deco.asset);
         if let Some(frame) = crate::video::frame_uri(&moving, true) {
             return Some(frame);
         }
     }
     Some(still)
+}
+
+/// A user's avatar decoration (frame), preferring `member_deco` over `user.avatar_decoration_data`.
+pub fn decoration_uri_with(
+    user: &discord::model::User,
+    member_deco: Option<&discord::model::AvatarDecoration>,
+    playing: bool,
+) -> Option<String> {
+    let d = member_deco
+        .filter(|d| !d.asset.is_empty())
+        .or_else(|| user.avatar_decoration_data.as_ref().filter(|d| !d.asset.is_empty()))?;
+    decoration_asset_uri(d, playing)
+}
+
+/// A user's avatar decoration (frame): Discord's animated PNG while `playing`
+/// (played by the animation player), the still otherwise or while it loads.
+pub fn decoration_uri(user: &discord::model::User, playing: bool) -> Option<String> {
+    decoration_uri_with(user, None, playing)
 }
 
 /// Image for an emoji given the way Discord's APIs do: a custom emoji ID, or
@@ -1503,17 +1543,118 @@ pub fn theme_surface_color(ctx: &egui::Context, at: egui::Pos2, surface: Surface
 }
 
 impl RustCord {
-    /// `user` as they appear in `guild`: Discord lets a member set a display
-    /// name style per server, which replaces their own one there.
+    /// `user` as they appear in `guild`: overlays per-server `display_name_styles`,
+    /// `avatar_decoration_data`, and `collectibles` (nameplate) from `store.members`
+    /// onto a cloned `User` when any override is present.
+    ///
+    /// Note: guild avatars use a different CDN path (`/guilds/{gid}/users/{uid}/avatars/{hash}`),
+    /// so avatars must be resolved via [`Self::avatar_uri_in`] / [`Self::avatar_uri_with`].
     pub(crate) fn user_in<'a>(&self, user: &'a discord::model::User, guild: Option<discord::model::Id>) -> std::borrow::Cow<'a, discord::model::User> {
-        match self.store.member_style(guild, user.id) {
-            Some(style) => {
-                let mut user = user.clone();
-                user.display_name_styles = Some(style.clone());
-                std::borrow::Cow::Owned(user)
-            }
-            None => std::borrow::Cow::Borrowed(user),
+        let style = self.store.member_style(guild, user.id);
+        let deco = self.store.member_decoration(guild, user.id);
+        let collectibles = self.store.member_collectibles(guild, user.id);
+        if style.is_none() && deco.is_none() && collectibles.is_none() {
+            return std::borrow::Cow::Borrowed(user);
         }
+        let mut user = user.clone();
+        if let Some(style) = style {
+            user.display_name_styles = Some(style.clone());
+        }
+        if let Some(d) = deco {
+            user.avatar_decoration_data = Some(d.clone());
+        }
+        if let Some(c) = collectibles {
+            user.collectibles = Some(c.clone());
+        }
+        std::borrow::Cow::Owned(user)
+    }
+
+    /// Effective per-server avatar hash for `user` in `guild`: prefers `explicit`
+    /// (e.g. from `Message.member`, `ProfileMember`, `ListItem::Member`, or raw JSON),
+    /// else falls back to `store.members`.
+    pub(crate) fn member_avatar_hash<'a>(
+        &'a self,
+        user: discord::model::Id,
+        guild: Option<discord::model::Id>,
+        explicit: Option<&'a str>,
+    ) -> Option<&'a str> {
+        let gid = guild?;
+        explicit
+            .filter(|h| !h.is_empty())
+            .or_else(|| self.store.member_avatar(Some(gid), user))
+    }
+
+    /// Guild-aware avatar URI (static or animated when `playing` is true), checking
+    /// `store.members` for a per-server avatar override in `guild`.
+    pub(crate) fn avatar_uri_in(
+        &self,
+        user: &discord::model::User,
+        guild: Option<discord::model::Id>,
+        size: u32,
+        playing: bool,
+    ) -> String {
+        self.avatar_uri_with(user, guild, None, size, playing)
+    }
+
+    /// Like [`Self::avatar_uri_in`], with an optional explicit member avatar hash
+    /// preferred over `store.members`.
+    pub(crate) fn avatar_uri_with(
+        &self,
+        user: &discord::model::User,
+        guild: Option<discord::model::Id>,
+        explicit_avatar: Option<&str>,
+        size: u32,
+        playing: bool,
+    ) -> String {
+        let hash = self.member_avatar_hash(user.id, guild, explicit_avatar);
+        avatar_uri_with(user, guild, hash, size, playing)
+    }
+
+    /// Raw CDN avatar URL for copying or full-size lightbox viewing (guild animated GIF
+    /// if `a_`, else guild PNG, else global `avatar_animated`).
+    pub(crate) fn avatar_cdn_url_in(
+        &self,
+        user: &discord::model::User,
+        guild: Option<discord::model::Id>,
+        explicit_avatar: Option<&str>,
+        size: u32,
+    ) -> String {
+        let hash = self.member_avatar_hash(user.id, guild, explicit_avatar);
+        user.guild_avatar_animated(guild, hash, size)
+    }
+
+    /// 128 px WebP avatar URL for dominant-colour palette extraction, using the
+    /// per-server avatar when present in `guild`.
+    pub(crate) fn avatar_palette_url_in(
+        &self,
+        user: &discord::model::User,
+        guild: Option<discord::model::Id>,
+        explicit_avatar: Option<&str>,
+    ) -> String {
+        if let (Some(g), Some(h)) = (guild, self.member_avatar_hash(user.id, guild, explicit_avatar)) {
+            return discord::model::guild_avatar_webp_url(g, user.id, h, 128);
+        }
+        match user.avatar.as_deref().filter(|h| !h.is_empty()) {
+            Some(h) => format!("https://cdn.discordapp.com/avatars/{}/{h}.webp?size=128", user.id),
+            None => user.avatar_or_default(128),
+        }
+    }
+
+    /// Guild-aware avatar decoration URI: prefers `explicit_deco`, then `store.members`,
+    /// then global `user.avatar_decoration_data`.
+    pub(crate) fn decoration_uri_in(
+        &self,
+        user: &discord::model::User,
+        guild: Option<discord::model::Id>,
+        explicit_deco: Option<&discord::model::AvatarDecoration>,
+        playing: bool,
+    ) -> Option<String> {
+        let member_deco = guild.and_then(|g| {
+            explicit_deco
+                .filter(|d| !d.asset.is_empty())
+                .or_else(|| self.store.member_decoration(Some(g), user.id))
+        });
+        decoration_uri_with(user, member_deco, playing)
     }
 }
 

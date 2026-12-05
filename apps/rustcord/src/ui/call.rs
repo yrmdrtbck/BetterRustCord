@@ -26,7 +26,9 @@ const TILE_COLORS: [u32; 8] = [0x3d4f9f, 0x2e7470, 0x6d3f86, 0x8a5130, 0x2f6497,
 /// One person in the call, as a tile shows them.
 struct Tile {
     id: Id,
+    guild: Option<Id>,
     user: Option<User>,
+    member_avatar: Option<String>,
     name: String,
     color: Color32,
     banner: Option<String>,
@@ -245,7 +247,7 @@ impl RustCord {
                 let user = self.store.users.get(v);
                 let av = Rect::from_center_size(pos2(right - 11.0, cy), vec2(22.0, 22.0));
                 p.circle_filled(av.center(), 12.5, t.bg_tertiary);
-                paint_avatar(ui, av, user.map(|u| u.avatar_or_default(48)), user.map_or("?", |u| u.display_name()));
+                paint_avatar(ui, av, user.map(|u| self.avatar_uri_in(u, gid, 48, false)), user.map_or("?", |u| u.display_name()));
                 right -= 16.0;
             }
             let spectators = Rect::from_min_max(pos2(right, cy - 12.0), pos2(first, cy + 12.0));
@@ -259,7 +261,7 @@ impl RustCord {
         let left_clip = ui.painter_at(Rect::from_min_max(pos2(x, cy - 16.0), pos2((right - 8.0).max(x), cy + 16.0)));
         let user = self.store.users.get(&streamer).cloned();
         let av = Rect::from_center_size(pos2(x + 11.0, cy), vec2(22.0, 22.0));
-        paint_avatar(ui, av, user.as_ref().map(|u| u.avatar_or_default(48)), user.as_ref().map_or("?", |u| u.display_name()));
+        paint_avatar(ui, av, user.as_ref().map(|u| self.avatar_uri_in(u, gid, 48, false)), user.as_ref().map_or("?", |u| u.display_name()));
         x = av.right() + 8.0;
         let nick = self.store.nick_in(gid, Some(channel), streamer);
         let shown = nick.or_else(|| user.as_ref().map(|u| u.display_name().to_string())).unwrap_or_default();
@@ -295,20 +297,31 @@ impl RustCord {
                 let user = if Some(id) == me { self.store.me.clone() } else { self.store.users.get(&id).cloned() };
                 let nick = self.store.nick_in(gid, Some(channel), id);
                 let name = nick.or_else(|| user.as_ref().map(|u| u.display_name().to_string())).unwrap_or_else(|| "Loading…".into());
-                let profile = self.profiles.get(&(id, gid)).or_else(|| self.profiles.get(&(id, None))).and_then(|r| r.as_ref().ok());
+                let exact_profile = self.profiles.get(&(id, gid)).and_then(|r| r.as_ref().ok());
+                let profile = exact_profile.or_else(|| self.profiles.get(&(id, None)).and_then(|r| r.as_ref().ok()));
                 let color = profile
                     .and_then(|p| p.theme_colors().map(|(a, _)| a).or_else(|| p.accent_color()))
                     .or_else(|| user.as_ref().and_then(|u| u.accent_color))
                     .map(rgb)
                     .unwrap_or_else(|| rgb(TILE_COLORS[(id.0 >> 22) as usize % TILE_COLORS.len()]));
                 // Animated banners stay still here: a call can run for hours.
-                let banner = profile.and_then(|p| p.banner_url()).map(|u| u.replace(".gif", ".png"));
+                let banner = match exact_profile {
+                    Some(p) => p.banner_url_for(gid),
+                    None => gid
+                        .and_then(|g| self.store.member_banner(Some(g), id).map(|h| discord::model::guild_banner_url(g, id, h, 600)))
+                        .or_else(|| profile.and_then(|p| p.banner_url_for(gid))),
+                }
+                .map(|u| u.replace(".gif", ".png"));
+                let member_avatar = exact_profile
+                    .and_then(|p| p.guild_avatar_hash())
+                    .or_else(|| self.store.member_avatar(gid, id))
+                    .map(String::from);
                 let flags = self.store.voice_flags.get(&id).copied().unwrap_or_default();
                 let (muted, deafened) = if Some(id) == me { (self.self_mute || self.self_deaf, self.self_deaf) } else { (flags.muted, flags.deafened) };
                 let me_tile = Some(id) == me;
                 let streaming = !ringing && if me_tile { self.go_live.as_ref().is_some_and(|g| g.channel == channel) } else { flags.streaming };
                 let speaking = !ringing && self.is_speaking(id);
-                Tile { id, user, name, color, banner, muted, deafened, server: flags.server_muted, speaking, streaming, stream_preview: None, preview: None, me: me_tile, ringing }
+                Tile { id, guild: gid, user, member_avatar, name, color, banner, muted, deafened, server: flags.server_muted, speaking, streaming, stream_preview: None, preview: None, me: me_tile, ringing }
             })
             .collect()
     }
@@ -439,6 +452,7 @@ impl RustCord {
 
     /// Not in this call: who's here and a Join button.
     fn call_lobby(&mut self, ui: &mut Ui, t: &Theme, area: Rect, channel: Id, name: &str) {
+        let gid = self.store.channels.get(&channel).and_then(|c| c.guild_id);
         let users = self.store.voice.get(&channel).cloned().unwrap_or_default();
         let c = area.center();
         let p = ui.painter_at(area);
@@ -466,7 +480,7 @@ impl RustCord {
                 let user = self.store.users.get(uid);
                 let av = Rect::from_center_size(pos2(x, y + 18.0), vec2(36.0, 36.0));
                 p.circle_filled(av.center(), 20.0, t.bg_tertiary);
-                paint_avatar(ui, av, user.map(|u| u.avatar_or_default(64)), user.map_or("?", |u| u.display_name()));
+                paint_avatar(ui, av, user.map(|u| self.avatar_uri_in(u, gid, 64, false)), user.map_or("?", |u| u.display_name()));
                 x += step;
             }
             if extra > 0 {
@@ -744,7 +758,12 @@ fn paint_tile_body(ui: &mut Ui, t: &Theme, rect: Rect, tile: &Tile) -> egui::Res
         }
         // A thin dark ring keeps light avatars off light tiles.
         p.circle_filled(av.center(), size / 2.0 + 3.0, Color32::from_black_alpha(70));
-        paint_avatar(ui, av, tile.user.as_ref().map(|u| u.avatar_or_default(if size > 64.0 { 256 } else { 128 })), &tile.name);
+        paint_avatar(
+            ui,
+            av,
+            tile.user.as_ref().map(|u| super::avatar_uri_with(u, tile.guild, tile.member_avatar.as_deref(), if size > 64.0 { 256 } else { 128 }, false)),
+            &tile.name,
+        );
         if s > 0.0 {
             p.circle_stroke(av.center(), size / 2.0 + 3.0, Stroke::new(3.0_f32, VOICE_GREEN.gamma_multiply(s)));
         }

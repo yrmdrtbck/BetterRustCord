@@ -1075,7 +1075,9 @@ impl RustCord {
             (Some(me), Some(role)) if !data.boosting => {
                 let nick = self.store.members.get(&(gid, me.id)).and_then(|m| m.nick.clone());
                 let color = if role.color != 0 { rgb(super::custom_color(role.color)) } else { t.header_primary };
-                Some((me.clone(), nick.unwrap_or_else(|| me.display_name().to_string()), color))
+                let avatar = self.avatar_uri_in(me, Some(gid), 80, false);
+                let deco = self.decoration_uri_in(me, Some(gid), None, false);
+                Some((avatar, deco, nick.unwrap_or_else(|| me.display_name().to_string()), color))
             }
             _ => None,
         };
@@ -1224,14 +1226,17 @@ impl RustCord {
                     }
                 }
                 let mut cy = card.top() + 41.0 + text.size().y + 16.0;
-                if let Some((me, name, color)) = &example {
+                if let Some((avatar, deco, name, color)) = &example {
                     let message = "wow, this looks so cool";
                     let name_w = width(ui, name, strong(16.0));
                     let content = (name_w + 4.0 + 14.0).max(width(ui, message, medium(16.0)));
                     let m = Rect::from_min_size(pos2(cx - (content + 78.0) / 2.0, cy), vec2(content + 78.0, 66.0));
                     ui.painter().rect_stroke(m.shrink(0.5), 8.0, Stroke::new(1.0_f32, t.border_subtle));
                     let av = Rect::from_min_size(m.min + vec2(13.0, 13.0), vec2(40.0, 40.0));
-                    super::paint_avatar(ui, av, Some(me.avatar_or_default(80)), name);
+                    super::paint_avatar(ui, av, Some(avatar.clone()), name);
+                    if let Some(frame) = deco.as_deref() {
+                        egui::Image::new(frame).paint_at(ui, av.expand(av.width() * 0.1));
+                    }
                     let tx = av.right() + 12.0;
                     line(ui.painter(), pos2(tx, m.top() + 13.0), 20.0, name, strong(16.0), *color);
                     paint_icon(ui, "gem", pos2(tx + name_w + 4.0, m.top() + 16.0), 14.0, PINK);
@@ -1657,6 +1662,8 @@ impl RustCord {
         let busy = self.guild_pages.boosts.toggling.is_some();
         let me = self.store.me.clone();
         let my_name = me.as_ref().map(|u| self.store.members.get(&(gid, u.id)).and_then(|m| m.nick.clone()).unwrap_or_else(|| u.display_name().to_string())).unwrap_or_default();
+        let my_avatar = me.as_ref().map(|u| self.avatar_uri_in(u, Some(gid), 80, false));
+        let my_deco = me.as_ref().and_then(|u| self.decoration_uri_in(u, Some(gid), None, false));
         // Your Boosts that aren't on a server or cooling down.
         let free: Option<Result<Vec<String>, String>> = match self.api_result("gp:boost-slots") {
             None => None,
@@ -1680,7 +1687,7 @@ impl RustCord {
         let (mut close, mut go) = (false, None);
         match &modal {
             Modal::Level(n) => (close, go) = level_modal(ctx, &t, &data, &c, *n, busy),
-            Modal::Perk(sku) => (close, go) = perk_modal(ctx, &t, &data, &c, sku, me.as_ref(), &my_name, busy),
+            Modal::Perk(sku) => (close, go) = perk_modal(ctx, &t, &data, &c, sku, my_avatar.as_deref(), my_deco.as_deref(), &my_name, busy),
             Modal::Packs => (close, go) = packs_modal(ctx, &t, &data, &c),
             Modal::Disable(sku) => {
                 let (title, cost) = (title_of(sku), data.powerup(sku).map_or(0, |p| p.cost));
@@ -1960,7 +1967,7 @@ fn level_modal(ctx: &egui::Context, t: &Theme, d: &BoostsData, c: &BoostCtx, n: 
 /// buttons of people who manage the server (Enable, or Disable and Configure),
 /// and an example message on the right.
 #[allow(clippy::too_many_arguments)]
-fn perk_modal(ctx: &egui::Context, t: &Theme, d: &BoostsData, c: &BoostCtx, sku: &str, me: Option<&User>, my_name: &str, busy: bool) -> (bool, Option<Go>) {
+fn perk_modal(ctx: &egui::Context, t: &Theme, d: &BoostsData, c: &BoostCtx, sku: &str, my_avatar: Option<&str>, my_deco: Option<&str>, my_name: &str, busy: bool) -> (bool, Option<Go>) {
     let Some(perk) = d.powerup(sku).cloned() else { return (true, None) };
     let (mut close, mut go) = (false, None);
     let (status, _) = d.status(&perk, c.tier, c.tier_override);
@@ -2035,8 +2042,11 @@ fn perk_modal(ctx: &egui::Context, t: &Theme, d: &BoostsData, c: &BoostCtx, sku:
         ui.painter().rect_filled(m, 8.0, modc(0.08));
         ui.painter().rect_stroke(m.shrink(0.5), 8.0, Stroke::new(1.0_f32, t.border_subtle));
         let av = Rect::from_min_size(m.min + vec2(13.0, 13.0), vec2(40.0, 40.0));
-        if let Some(me) = me {
-            super::paint_avatar(ui, av, Some(me.avatar_or_default(80)), my_name);
+        if let Some(av_url) = my_avatar {
+            super::paint_avatar(ui, av, Some(av_url.to_string()), my_name);
+            if let Some(frame) = my_deco {
+                egui::Image::new(frame).paint_at(ui, av.expand(av.width() * 0.1));
+            }
         }
         let tx = av.right() + 12.0;
         let mp = ui.painter_at(m.shrink(8.0));

@@ -155,7 +155,7 @@ impl RustCord {
                                             ui.painter().hline(row.left() + 16.0..=row.right() - 16.0, row.top(), Stroke::new(1.0_f32, t.border_subtle));
                                         }
                                         let av = Rect::from_center_size(pos2(row.left() + 28.0, row.center().y), vec2(24.0, 24.0));
-                                        super::paint_avatar(ui, av, Some(u.avatar_or_default(64)), u.display_name());
+                                        super::paint_avatar(ui, av, Some(self.avatar_uri_in(u, guild, 64, false)), u.display_name());
                                         let nick = self.store.nick_in(guild, Some(channel), u.id);
                                         let shown = nick.unwrap_or_else(|| u.display_name().to_string());
                                         let p = ui.painter_at(row.shrink2(vec2(12.0, 0.0)));

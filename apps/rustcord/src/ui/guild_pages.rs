@@ -218,6 +218,7 @@ impl MembersPage {
 pub struct MemberRow {
     pub user: User,
     pub nick: Option<String>,
+    pub avatar: Option<String>,
     pub roles: Vec<Id>,
     pub joined: Option<DateTime<Utc>>,
     pub invite: Option<String>,
@@ -714,6 +715,7 @@ fn parse_member_rows(v: &Value) -> Vec<MemberRow> {
             Some(MemberRow {
                 user,
                 nick: mem["nick"].as_str().map(String::from),
+                avatar: mem["avatar"].as_str().filter(|s| !s.is_empty()).map(String::from),
                 roles: mem["roles"].as_array().map(|a| a.iter().filter_map(Id::from_value).collect()).unwrap_or_default(),
                 joined: mem["joined_at"].as_str().and_then(parse_time),
                 invite: m["source_invite_code"].as_str().filter(|s| !s.is_empty()).map(String::from),
@@ -1081,7 +1083,7 @@ impl RustCord {
                     .filter(|((g, _), _)| *g == gid)
                     .filter_map(|((_, u), info)| {
                         let user = self.store.users.get(u)?.clone();
-                        Some(MemberRow { user, nick: info.nick.clone(), roles: info.roles.clone(), joined: None, invite: None, source: None })
+                        Some(MemberRow { user, nick: info.nick.clone(), avatar: info.avatar.clone(), roles: info.roles.clone(), joined: None, invite: None, source: None })
                     })
                     .filter(|r| {
                         q.is_empty()
@@ -1237,7 +1239,8 @@ impl RustCord {
                         // Name: avatar, display name in the role colour, username.
                         let display = row.nick.clone().unwrap_or_else(|| row.user.display_name().to_string());
                         let av = Rect::from_center_size(pos2(col(0) + 24.0, cy), vec2(32.0, 32.0));
-                        paint_avatar(ui, av, Some(row.user.avatar_or_default(64)), &display);
+                        let mem_av = row.avatar.as_deref().or_else(|| store.member_avatar(Some(gid), row.user.id));
+                        paint_avatar(ui, av, Some(super::avatar_uri_with(&row.user, Some(gid), mem_av, 64, false)), &display);
                         let color = roles.iter().filter(|r| r.color != 0 && row.roles.contains(&r.id)).max_by_key(|r| r.position).map(|r| rgb(r.color)).unwrap_or(t.header_primary);
                         let np = ui.painter_at(Rect::from_x_y_ranges((av.right() + 8.0)..=(col(1) - 10.0), r.y_range()));
                         let nr = np.text(pos2(av.right() + 10.0, cy - 8.0), Align2::LEFT_CENTER, &display, strong(14.0), color);

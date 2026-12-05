@@ -1586,9 +1586,16 @@ impl RustCord {
                 self.apply_account_settings(s, true);
             }
             Event::Profile { user, guild, result } => {
-                if Some(user) == self.store.me_id() {
-                    if let Ok(p) = &result {
+                if let Ok(p) = &result {
+                    if Some(user) == self.store.me_id() {
                         log::info!("profile: your theme colours {:06x?} (server profile: {})", p.theme_colors(), guild.is_some());
+                    }
+                    if !p.user.username.is_empty() {
+                        self.store.users.insert(p.user.id, p.user.clone());
+                    }
+                    if let (Some(g), Some(gm)) = (guild, p.guild_member.as_ref()) {
+                        let banner = p.guild_member_profile.as_ref().and_then(|gp| gp.banner.as_deref());
+                        self.store.remember_profile_member(g, user, gm, banner);
                     }
                 }
                 self.profiles.insert((user, guild), result);
@@ -1787,15 +1794,56 @@ impl RustCord {
             "GUILD_MEMBER_UPDATE" => {
                 if let Some(g) = Id::from_value(&d["guild_id"]) {
                     self.store.remember_member(g, &d);
+                    if let Ok(u) = discord::model::User::deserialize(&d["user"]) {
+                        if !u.username.is_empty() {
+                            self.store.users.insert(u.id, u);
+                        }
+                    }
+                    if let Some(uid) = Id::from_value(&d["user"]["id"]).or_else(|| Id::from_value(&d["user_id"])) {
+                        self.profiles.remove(&(uid, Some(g)));
+                        self.profile_requested.remove(&(uid, Some(g)));
+                        let viewing = self.profile.as_ref().is_some_and(|p| p.user.id == uid && p.guild == Some(g))
+                            || self.full_profile.as_ref().is_some_and(|p| p.user.id == uid && p.guild == Some(g));
+                        if viewing {
+                            self.want_profile(uid, Some(g));
+                        }
+                    }
                 }
                 self.store.member_update(&d)
+            }
+            "USER_UPDATE" => {
+                if let Ok(mut u) = discord::model::User::deserialize(&d) {
+                    if !u.username.is_empty() {
+                        let uid = u.id;
+                        if self.store.me_id() == Some(uid) {
+                            if u.premium_type.is_none() {
+                                u.premium_type = self.store.me.as_ref().and_then(|m| m.premium_type);
+                            }
+                            self.store.me = Some(u.clone());
+                        }
+                        self.store.users.insert(uid, u);
+                        self.profiles.retain(|(u_id, _), _| *u_id != uid);
+                        self.profile_requested.retain(|(u_id, _)| *u_id != uid);
+                        if self.store.me_id() == Some(uid) {
+                            self.want_profile(uid, None);
+                        }
+                        if let Some(g) = self.profile.as_ref().filter(|p| p.user.id == uid).map(|p| p.guild) {
+                            self.want_profile(uid, g);
+                        }
+                        if let Some(g) = self.full_profile.as_ref().filter(|p| p.user.id == uid).map(|p| p.guild) {
+                            self.want_profile(uid, g);
+                        }
+                    }
+                }
             }
             "GUILD_MEMBERS_CHUNK" => {
                 if let Some(g) = Id::from_value(&d["guild_id"]) {
                     for m in d["members"].as_array().into_iter().flatten() {
                         self.store.remember_member(g, m);
                         if let Ok(u) = discord::model::User::deserialize(&m["user"]) {
-                            self.store.users.entry(u.id).or_insert(u);
+                            if !u.username.is_empty() {
+                                self.store.users.insert(u.id, u);
+                            }
                         }
                     }
                 }
@@ -1806,10 +1854,12 @@ impl RustCord {
             | "MESSAGE_REACTION_REMOVE_ALL"
             | "MESSAGE_REACTION_REMOVE_EMOJI" => self.store.reaction_event(name, &d),
             "MESSAGE_CREATE" => {
-                if let (Some(g), Some(member)) = (Id::from_value(&d["guild_id"]), d.get("member")) {
-                    let mut m = member.clone();
-                    m["user"] = d["author"].clone();
-                    self.store.remember_member(g, &m);
+                if let (Some(g), Some(member), Some(uid)) = (
+                    Id::from_value(&d["guild_id"]),
+                    d.get("member").filter(|m| m.is_object()),
+                    Id::from_value(&d["author"]["id"]),
+                ) {
+                    self.store.remember_member_as(g, uid, member);
                 }
                 let Ok(mut msg) = Message::deserialize(&d) else { return };
                 self.rencord.message_create(&mut msg);

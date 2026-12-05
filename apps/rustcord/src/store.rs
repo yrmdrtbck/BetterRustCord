@@ -2,7 +2,7 @@
 //! permissions and typing indicators.
 
 use discord::model::{
-    channel_kind, permissions, Activity, Channel, DisplayNameStyle, Guild, Id, Message, Presence, Reaction, ReactionEmoji,
+    channel_kind, permissions, Activity, AvatarDecoration, Channel, Collectibles, DisplayNameStyle, Guild, Id, Message, Presence, ProfileMember, Reaction, ReactionEmoji,
     Relationship, Role, User,
 };
 use discord::settings_proto::{CustomStatus, Folder};
@@ -71,6 +71,9 @@ pub enum ListItem {
         user: User,
         nick: Option<String>,
         roles: Vec<Id>,
+        avatar: Option<String>,
+        avatar_decoration_data: Option<AvatarDecoration>,
+        collectibles: Option<Collectibles>,
         styles: Option<DisplayNameStyle>,
         presence: Presence,
         /// When they started boosting the server (ISO 8601), if they do.
@@ -89,11 +92,19 @@ pub struct MemberList {
 }
 
 /// What RustCord knows of someone's membership in a server (for name colours,
-/// nicknames and role icons in chat).
+/// nicknames, role icons, and per-server avatars/banners/decorations/nameplates).
 #[derive(Clone, Debug, Default)]
 pub struct MemberInfo {
     pub nick: Option<String>,
     pub roles: Vec<Id>,
+    /// Per-server avatar hash (overrides `user.avatar` in this server).
+    pub avatar: Option<String>,
+    /// Per-server banner hash (overrides `user.banner` / `user_profile.banner` in this server).
+    pub banner: Option<String>,
+    /// Per-server avatar decoration (overrides `user.avatar_decoration_data` in this server).
+    pub avatar_decoration_data: Option<AvatarDecoration>,
+    /// Per-server collectibles / nameplate (overrides `user.collectibles` in this server).
+    pub collectibles: Option<Collectibles>,
     /// The display name style they set for this server.
     pub styles: Option<DisplayNameStyle>,
 }
@@ -101,6 +112,18 @@ pub struct MemberInfo {
 /// A member object's own display name style (`display_name_styles`).
 fn member_styles(member: &Value) -> Option<DisplayNameStyle> {
     DisplayNameStyle::deserialize(&member["display_name_styles"]).ok()
+}
+
+fn member_str(member: &Value, key: &str) -> Option<String> {
+    member[key].as_str().filter(|s| !s.is_empty()).map(String::from)
+}
+
+fn member_decoration(member: &Value) -> Option<AvatarDecoration> {
+    AvatarDecoration::deserialize(&member["avatar_decoration_data"]).ok().filter(|d| !d.asset.is_empty())
+}
+
+fn member_collectibles(member: &Value) -> Option<Collectibles> {
+    Collectibles::deserialize(&member["collectibles"]).ok().filter(|c| c.nameplate.as_ref().is_some_and(|n| !n.asset.is_empty()))
 }
 
 fn parse_list_item(v: &Value) -> Option<ListItem> {
@@ -115,8 +138,11 @@ fn parse_list_item(v: &Value) -> Option<ListItem> {
     let presence = m.get("presence").and_then(parse_presence).map(|(_, p)| p).unwrap_or_default();
     Some(ListItem::Member {
         user,
-        nick: m["nick"].as_str().map(String::from),
+        nick: member_str(m, "nick"),
         roles: ids(&m["roles"]),
+        avatar: member_str(m, "avatar"),
+        avatar_decoration_data: member_decoration(m),
+        collectibles: member_collectibles(m),
         styles: member_styles(m),
         presence,
         boosting_since: m["premium_since"].as_str().map(String::from),
@@ -362,10 +388,11 @@ impl Store {
             for (i, g) in guilds.iter().enumerate() {
                 let Some(gid) = self.upsert_guild(g) else { continue };
                 let members = merged.and_then(|m| m.get(i)).and_then(Value::as_array);
-                if let (Some(members), Some(me)) = (members, me) {
+                if let Some(members) = members {
                     for m in members {
+                        self.remember_member(gid, m);
                         let uid = Id::from_value(&m["user_id"]).or_else(|| Id::from_value(&m["user"]["id"]));
-                        if uid == Some(me) {
+                        if me.is_some() && uid == me {
                             self.my_roles.insert(gid, ids(&m["roles"]));
                         }
                     }
@@ -609,14 +636,19 @@ impl Store {
                 self.channels.insert(c.id, c);
             }
         }
-        // Your roles here (classic READY / GUILD_CREATE list your own member),
-        // needed to hide channels you can't see.
-        if let Some(me) = self.me_id() {
-            for m in g["members"].as_array().into_iter().flatten() {
-                let uid = Id::from_value(&m["user"]["id"]).or_else(|| Id::from_value(&m["user_id"]));
-                if uid == Some(me) {
-                    self.my_roles.insert(id, ids(&m["roles"]));
+        // Initial members (classic READY / GUILD_CREATE list your own member
+        // and any others): keep their per-server info and your roles for permissions.
+        let me = self.me_id();
+        for m in g["members"].as_array().into_iter().flatten() {
+            self.remember_member(id, m);
+            if let Ok(u) = User::deserialize(&m["user"]) {
+                if !u.username.is_empty() {
+                    self.users.entry(u.id).or_insert(u);
                 }
+            }
+            let uid = Id::from_value(&m["user"]["id"]).or_else(|| Id::from_value(&m["user_id"]));
+            if me.is_some() && uid == me {
+                self.my_roles.insert(id, ids(&m["roles"]));
             }
         }
         self.guilds.insert(id, GuildState { guild, channels: channel_ids });
@@ -1293,6 +1325,7 @@ impl Store {
         // that (plus slack for counts that lag behind) is not one to grow to.
         let max_len = list.member_count as usize + list.group_counts.len() + 1024;
         let index = |v: &Value| v.as_u64().map_or(0, |n| n.min(max_len as u64) as usize);
+        let mut raw_members: Vec<&Value> = Vec::new();
         for op in v["ops"].as_array().into_iter().flatten() {
             match op["op"].as_str().unwrap_or("") {
                 "SYNC" => {
@@ -1305,11 +1338,17 @@ impl Store {
                         if list.items.len() <= idx {
                             list.items.resize(idx + 1, None);
                         }
+                        if let Some(m) = item.get("member") {
+                            raw_members.push(m);
+                        }
                         list.items[idx] = parse_list_item(item);
                     }
                 }
                 "INSERT" => {
                     let idx = index(&op["index"]).min(list.items.len());
+                    if let Some(m) = op["item"].get("member") {
+                        raw_members.push(m);
+                    }
                     list.items.insert(idx, parse_list_item(&op["item"]));
                 }
                 "UPDATE" => {
@@ -1319,6 +1358,9 @@ impl Store {
                     }
                     if list.items.len() <= idx {
                         list.items.resize(idx + 1, None);
+                    }
+                    if let Some(m) = op["item"].get("member") {
+                        raw_members.push(m);
                     }
                     list.items[idx] = parse_list_item(&op["item"]);
                 }
@@ -1338,11 +1380,9 @@ impl Store {
             }
         }
         // Keep the shared presence/user/member caches warm from the list.
-        let mut fresh_members = Vec::new();
         for item in list.items.iter().flatten() {
-            if let ListItem::Member { user, presence, nick, roles, styles, .. } = item {
+            if let ListItem::Member { user, presence, .. } = item {
                 fresh_presences.push((user.clone(), presence.clone()));
-                fresh_members.push((user.id, MemberInfo { nick: nick.clone(), roles: roles.clone(), styles: styles.clone() }));
             }
         }
         for (u, p) in fresh_presences {
@@ -1353,27 +1393,91 @@ impl Store {
             }
             self.users.entry(u.id).or_insert(u);
         }
-        for (uid, info) in fresh_members {
-            self.members.insert((gid, uid), info);
+        for m in raw_members {
+            self.remember_member(gid, m);
         }
     }
 
-    /// Remember a member object (`{user, nick, roles}`) from any event.
+    /// Remember a member object (`{user, nick, roles, avatar, banner, ...}`) from any event.
+    /// Keys that are absent from a partial payload preserve existing cached values; keys
+    /// explicitly set to `null` clear them.
     pub fn remember_member(&mut self, guild: Id, m: &Value) {
         let Some(uid) = Id::from_value(&m["user"]["id"]).or_else(|| Id::from_value(&m["user_id"])) else { return };
-        self.members.insert((guild, uid), MemberInfo { nick: m["nick"].as_str().map(String::from), roles: ids(&m["roles"]), styles: member_styles(m) });
+        self.remember_member_as(guild, uid, m);
+    }
+
+    /// Like [`Self::remember_member`], when the member's user ID is already known
+    /// (e.g. from `MESSAGE_CREATE.author`, `VOICE_STATE_UPDATE.user_id`, `TYPING_START.user_id`).
+    pub fn remember_member_as(&mut self, guild: Id, uid: Id, m: &Value) {
+        let info = self.members.entry((guild, uid)).or_default();
+        if m.get("nick").is_some() {
+            info.nick = member_str(m, "nick");
+        }
+        if m.get("roles").is_some() {
+            info.roles = ids(&m["roles"]);
+        }
+        if m.get("avatar").is_some() {
+            info.avatar = member_str(m, "avatar");
+        }
+        if m.get("banner").is_some() {
+            info.banner = member_str(m, "banner");
+        }
+        if m.get("avatar_decoration_data").is_some() {
+            info.avatar_decoration_data = member_decoration(m);
+        }
+        if m.get("collectibles").is_some() {
+            info.collectibles = member_collectibles(m);
+        }
+        if m.get("display_name_styles").is_some() {
+            info.styles = member_styles(m);
+        }
+    }
+
+    /// Sync a `GET /users/{id}/profile?guild_id=...` member into the store's member cache.
+    pub fn remember_profile_member(&mut self, guild: Id, user: Id, m: &ProfileMember, profile_banner: Option<&str>) {
+        let info = self.members.entry((guild, user)).or_default();
+        info.nick = m.nick.as_deref().filter(|s| !s.is_empty()).map(String::from);
+        info.roles = m.roles.clone();
+        info.avatar = m.avatar.as_deref().filter(|s| !s.is_empty()).map(String::from);
+        info.banner = profile_banner
+            .filter(|s| !s.is_empty())
+            .or_else(|| m.banner.as_deref().filter(|s| !s.is_empty()))
+            .map(String::from);
+        info.avatar_decoration_data = m.avatar_decoration_data.clone().filter(|d| !d.asset.is_empty());
+        info.collectibles = m.collectibles.clone().filter(|c| c.nameplate.as_ref().is_some_and(|n| !n.asset.is_empty()));
+        info.styles = m.display_name_styles.clone();
+    }
+
+    pub fn member_info(&self, guild: Option<Id>, user: Id) -> Option<&MemberInfo> {
+        self.members.get(&(guild?, user))
+    }
+
+    pub fn member_avatar(&self, guild: Option<Id>, user: Id) -> Option<&str> {
+        self.member_info(guild, user)?.avatar.as_deref().filter(|h| !h.is_empty())
+    }
+
+    pub fn member_banner(&self, guild: Option<Id>, user: Id) -> Option<&str> {
+        self.member_info(guild, user)?.banner.as_deref().filter(|h| !h.is_empty())
+    }
+
+    pub fn member_decoration(&self, guild: Option<Id>, user: Id) -> Option<&AvatarDecoration> {
+        self.member_info(guild, user)?.avatar_decoration_data.as_ref().filter(|d| !d.asset.is_empty())
+    }
+
+    pub fn member_collectibles(&self, guild: Option<Id>, user: Id) -> Option<&Collectibles> {
+        self.member_info(guild, user)?.collectibles.as_ref().filter(|c| c.nameplate.as_ref().is_some_and(|n| !n.asset.is_empty()))
     }
 
     /// The display name style `user` set for `guild`, when they set one.
     pub fn member_style(&self, guild: Option<Id>, user: Id) -> Option<&DisplayNameStyle> {
-        self.members.get(&(guild?, user))?.styles.as_ref()
+        self.member_info(guild, user)?.styles.as_ref()
     }
 
     /// Authors in a server's messages RustCord has no member info for yet.
     pub fn unknown_members(&self, guild: Id, msgs: &[Message]) -> Vec<Id> {
         let mut out: Vec<Id> = msgs
             .iter()
-            .filter(|m| m.member.is_none() && !m.author.bot && !self.members.contains_key(&(guild, m.author.id)))
+            .filter(|m| m.member.is_none() && m.webhook_id.is_none() && !m.author.system && !self.members.contains_key(&(guild, m.author.id)))
             .map(|m| m.author.id)
             .collect();
         out.sort();
@@ -1423,13 +1527,14 @@ impl Store {
             }
         }
         let member = &v["member"];
-        if let Ok(m) = User::deserialize(&member["user"]) {
-            if !m.username.is_empty() {
-                if let Some(g) = Id::from_value(&v["guild_id"]) {
-                    let info = MemberInfo { nick: member["nick"].as_str().map(str::to_string), roles: ids(&member["roles"]), styles: member_styles(member) };
-                    self.members.insert((g, m.id), info);
+        if member.is_object() {
+            if let Some(g) = Id::from_value(&v["guild_id"]) {
+                self.remember_member_as(g, user, member);
+            }
+            if let Ok(m) = User::deserialize(&member["user"]) {
+                if !m.username.is_empty() {
+                    self.users.insert(m.id, m);
                 }
-                self.users.insert(m.id, m);
             }
         }
     }
@@ -1745,6 +1850,9 @@ impl Store {
 
     pub fn typing_start(&mut self, v: &Value) {
         let (Some(ch), Some(user)) = (Id::from_value(&v["channel_id"]), Id::from_value(&v["user_id"])) else { return };
+        if let (Some(g), Some(member)) = (Id::from_value(&v["guild_id"]), v.get("member").filter(|m| m.is_object())) {
+            self.remember_member_as(g, user, member);
+        }
         if Some(user) == self.me_id() {
             return;
         }
@@ -2107,5 +2215,55 @@ mod tests {
         // Idempotent if CHANNEL_DELETE arrives after local removal.
         store.remove_channel_by_id(Id(31));
         assert_eq!(store.dm_list(), [Id(30)]);
+    }
+
+    #[test]
+    fn member_per_server_fields_merge_and_clear() {
+        let mut store = Store::default();
+        let g = Id(500);
+        let u = Id(42);
+        // Full member from READY merged_members populates avatar, banner, decoration, collectibles.
+        store.load_ready(&json!({
+            "user": { "id": "42", "username": "me" },
+            "users": [],
+            "guilds": [{ "id": "500", "properties": { "name": "S" }, "roles": [], "channels": [] }],
+            "merged_members": [[{
+                "user_id": "42",
+                "nick": "ServerMe",
+                "roles": ["7"],
+                "avatar": "srv_av",
+                "banner": "srv_bn",
+                "avatar_decoration_data": { "asset": "a_srv_deco", "sku_id": "10" },
+                "collectibles": { "nameplate": { "asset": "nameplates/srv/", "palette": "sky" } }
+            }]]
+        }));
+        assert_eq!(store.member_avatar(Some(g), u), Some("srv_av"));
+        assert_eq!(store.member_banner(Some(g), u), Some("srv_bn"));
+        assert_eq!(store.member_decoration(Some(g), u).map(|d| d.asset.as_str()), Some("a_srv_deco"));
+        assert_eq!(
+            store.member_collectibles(Some(g), u).and_then(|c| c.nameplate_url()).as_deref(),
+            Some("https://cdn.discordapp.com/assets/collectibles/nameplates/srv/static.png")
+        );
+
+        // Partial member event (omitting banner & collectibles) preserves cached values.
+        store.remember_member_as(g, u, &json!({ "nick": "NewNick", "avatar": "srv_av_2" }));
+        assert_eq!(store.member_info(Some(g), u).and_then(|m| m.nick.as_deref()), Some("NewNick"));
+        assert_eq!(store.member_avatar(Some(g), u), Some("srv_av_2"));
+        assert_eq!(store.member_banner(Some(g), u), Some("srv_bn"));
+        assert_eq!(store.member_decoration(Some(g), u).map(|d| d.asset.as_str()), Some("a_srv_deco"));
+        assert!(store.member_collectibles(Some(g), u).is_some());
+
+        // Explicit null clears fields (e.g. GUILD_MEMBER_UPDATE clearing per-server overrides).
+        store.remember_member(g, &json!({
+            "user": { "id": "42" },
+            "avatar": null,
+            "banner": null,
+            "avatar_decoration_data": null,
+            "collectibles": null
+        }));
+        assert_eq!(store.member_avatar(Some(g), u), None);
+        assert_eq!(store.member_banner(Some(g), u), None);
+        assert!(store.member_decoration(Some(g), u).is_none());
+        assert!(store.member_collectibles(Some(g), u).is_none());
     }
 }

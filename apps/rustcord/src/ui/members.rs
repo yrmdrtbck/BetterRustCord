@@ -72,8 +72,22 @@ impl RustCord {
                         p.text(pos2(r.left() + 16.0, r.center().y), Align2::LEFT_CENTER, format!("{} — {}", role_name(id), count), crate::style::medium(14.0), t.channel_default);
                         ui.add_space(4.0);
                     }
-                    Some(ListItem::Member { user, nick, roles: member_roles, presence, boosting_since, .. }) => {
-                        let styled = self.user_in(user, Some(gid));
+                    Some(ListItem::Member { user: raw_user, nick, roles: member_roles, avatar, avatar_decoration_data, collectibles, styles, presence, boosting_since, .. }) => {
+                        let has_cached = self.store.member_info(Some(gid), raw_user.id).is_some();
+                        let mut styled = self.user_in(raw_user, Some(gid));
+                        if !has_cached {
+                            let need_style = styles.is_some();
+                            let list_collectibles = collectibles.as_ref().filter(|c| c.nameplate.as_ref().is_some_and(|n| !n.asset.is_empty()));
+                            if need_style || list_collectibles.is_some() {
+                                let u = styled.to_mut();
+                                if let Some(s) = styles {
+                                    u.display_name_styles = Some(s.clone());
+                                }
+                                if let Some(c) = list_collectibles {
+                                    u.collectibles = Some(c.clone());
+                                }
+                            }
+                        }
                         let user: &discord::model::User = &styled;
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), super::dense(44.0)), Sense::click());
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -96,8 +110,9 @@ impl RustCord {
                         }
                         let av = Rect::from_center_size(pos2(inner.left() + 24.0, inner.center().y), vec2(32.0, 32.0));
                         let name = nick.clone().unwrap_or_else(|| user.display_name().to_string());
-                        paint_avatar(ui, av, Some(super::avatar_uri(user, 64, resp.hovered())), &name);
-                        if let Some(deco) = super::decoration_uri(user, resp.hovered()) {
+                        let (mem_avatar, mem_deco) = if has_cached { (None, None) } else { (avatar.as_deref(), avatar_decoration_data.as_ref()) };
+                        paint_avatar(ui, av, Some(self.avatar_uri_with(raw_user, Some(gid), mem_avatar, 64, resp.hovered())), &name);
+                        if let Some(deco) = self.decoration_uri_in(raw_user, Some(gid), mem_deco, resp.hovered()) {
                             egui::Image::new(deco).paint_at(ui, av.expand(av.width() * 0.1));
                         }
                         if !dim {
@@ -147,10 +162,10 @@ impl RustCord {
                         }
                         ui.set_opacity(opacity);
                         if resp.clicked() {
-                            open = Some((user.clone(), rect.left_top()));
+                            open = Some((raw_user.clone(), rect.left_top()));
                         }
                         if resp.secondary_clicked() {
-                            menu = Some((user.clone(), resp.interact_pointer_pos().unwrap_or(rect.center())));
+                            menu = Some((raw_user.clone(), resp.interact_pointer_pos().unwrap_or(rect.center())));
                         }
                     }
                     None => {
@@ -421,8 +436,9 @@ impl RustCord {
                     // Discord: the avatar sits 2 px below the text's top.
                     let (r, _) = ui.allocate_exact_size(vec2(40.0, 42.0), Sense::hover());
                     let av = Rect::from_min_size(r.min + vec2(0.0, 2.0), vec2(40.0, 40.0));
-                    paint_avatar(ui, av, Some(super::avatar_uri(&m.author, 80, false)), m.display_name());
-                    if let Some(deco) = super::decoration_uri(&m.author, false) {
+                    let gid = self.guild_of(m);
+                    paint_avatar(ui, av, Some(self.message_avatar_uri(m, gid, 80, false)), m.display_name());
+                    if let Some(deco) = self.message_decoration_uri(m, gid, false) {
                         egui::Image::new(deco).paint_at(ui, av.expand(av.width() * 0.1));
                     }
                     ui.add_space(16.0);
@@ -770,7 +786,12 @@ impl RustCord {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             ui.add_space(16.0);
             let (r, _) = ui.allocate_exact_size(vec2(40.0, 42.0), Sense::hover());
-            paint_avatar(ui, Rect::from_min_size(r.min + vec2(0.0, 2.0), vec2(40.0, 40.0)), Some(super::avatar_uri(&m.author, 80, false)), m.display_name());
+            let av = Rect::from_min_size(r.min + vec2(0.0, 2.0), vec2(40.0, 40.0));
+            let gid = self.guild_of(m);
+            paint_avatar(ui, av, Some(self.message_avatar_uri(m, gid, 80, false)), m.display_name());
+            if let Some(deco) = self.message_decoration_uri(m, gid, false) {
+                egui::Image::new(deco).paint_at(ui, av.expand(av.width() * 0.1));
+            }
             ui.add_space(16.0);
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width() - 16.0);
@@ -809,7 +830,11 @@ impl RustCord {
         let t = &self.theme;
         ui.horizontal_top(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-            paint_avatar(ui, r, Some(m.author.avatar_or_default(64)), m.display_name());
+            let gid = self.guild_of(m);
+            paint_avatar(ui, r, Some(self.message_avatar_uri(m, gid, 64, false)), m.display_name());
+            if let Some(deco) = self.message_decoration_uri(m, gid, false) {
+                egui::Image::new(deco).paint_at(ui, r.expand(r.width() * 0.1));
+            }
             ui.add_space(8.0);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {

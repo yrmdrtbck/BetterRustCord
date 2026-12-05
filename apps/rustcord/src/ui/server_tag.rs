@@ -343,6 +343,8 @@ impl RustCord {
         let me = self.store.me.as_ref();
         let wearing = me.and_then(|m| m.primary_guild.as_ref().or(m.clan.as_ref())).is_some_and(|pg| pg.identity_guild_id == Some(g) && pg.identity_enabled == Some(true));
         let my_name = me.map(|u| self.store.members.get(&(g, u.id)).and_then(|m| m.nick.clone()).unwrap_or_else(|| u.display_name().to_string())).unwrap_or_default();
+        let my_avatar = me.map(|u| self.avatar_uri_in(u, Some(g), 80, false));
+        let my_deco = me.and_then(|u| self.decoration_uri_in(u, Some(g), None, false));
         let (unlocked, locked) = badge_lists(&gs.guild);
         let adopting = self.api_busy("set_server_tag");
 
@@ -649,9 +651,9 @@ impl RustCord {
             p.rect_filled(Rect::from_min_size(pos2(own.left(), rule), vec2(SIDE_W, 1.0)), 0.0, t.bg_primary);
             let at = pos2(own.left() + 16.0, rule + 13.0);
             let av = Rect::from_min_size(at, vec2(40.0, 40.0));
-            if let Some(me) = me {
-                super::super::paint_avatar(ui, av, Some(me.avatar_or_default(80)), &my_name);
-                if let Some(frame) = super::super::decoration_uri(me, false) {
+            if let Some(av_url) = my_avatar.as_deref() {
+                super::super::paint_avatar(ui, av, Some(av_url.to_string()), &my_name);
+                if let Some(frame) = my_deco.as_deref() {
                     egui::Image::new(frame).paint_at(ui, av.expand(4.0));
                 }
             }

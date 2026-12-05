@@ -190,7 +190,8 @@ impl RustCord {
             let nick = vstr(m, "nick");
             let name = if nick.is_empty() { user.display_name() } else { nick };
             let av = Rect::from_center_size(pos2(row.left() + 24.0, y), vec2(32.0, 32.0));
-            crate::ui::paint_avatar(ui, av, Some(user.avatar_or_default(64)), name);
+            let mem_avatar = m["avatar"].as_str().filter(|s| !s.is_empty());
+            crate::ui::paint_avatar(ui, av, Some(self.avatar_uri_with(&user, Some(g), mem_avatar, 64, false)), name);
             let p = ui.painter_at(Rect::from_min_max(row.min, pos2(cols[0] - 8.0, row.bottom())));
             p.text(pos2(av.right() + 12.0, y - 9.0), Align2::LEFT_CENTER, name, bold_font(14.0), t.header_primary);
             let under = p.text(pos2(av.right() + 12.0, y + 9.0), Align2::LEFT_CENTER, &user.username, FontId::proportional(12.0), t.text_muted);

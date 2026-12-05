@@ -444,23 +444,28 @@ pub struct DisplayNameStyle {
     pub colors: Vec<u32>,
 }
 
-impl User {
-    /// Verified app (bot) badge.
-    pub fn verified_bot(&self) -> bool {
-        self.bot && self.public_flags & (1 << 16) != 0
+impl AvatarDecoration {
+    /// CDN URL of the avatar decoration (animated APNG when `animated` and asset starts with `a_`).
+    pub fn url(&self, animated: bool) -> Option<String> {
+        if self.asset.is_empty() {
+            return None;
+        }
+        let pass = if animated && self.asset.starts_with("a_") { "true" } else { "false" };
+        Some(format!("https://cdn.discordapp.com/avatar-decoration-presets/{}.png?size=96&passthrough={pass}", self.asset))
     }
+}
 
-    /// Still image of the user's nameplate, if they have one.
+impl Collectibles {
+    /// Still image of the nameplate, if present and non-empty.
     pub fn nameplate_url(&self) -> Option<String> {
-        let np = self.collectibles.as_ref()?.nameplate.as_ref().filter(|n| !n.asset.is_empty())?;
+        let np = self.nameplate.as_ref().filter(|n| !n.asset.is_empty())?;
         let asset = if np.asset.ends_with('/') { np.asset.clone() } else { format!("{}/", np.asset) };
         Some(format!("https://cdn.discordapp.com/assets/collectibles/{asset}static.png"))
     }
 
-    /// The nameplate's palette colour (Discord's dark-theme background, 0xRRGGBB):
-    /// the tint behind the picture and the plated buttons' hover.
+    /// The nameplate's palette colour (Discord's dark-theme background, 0xRRGGBB).
     pub fn nameplate_color(&self) -> Option<u32> {
-        let np = self.collectibles.as_ref()?.nameplate.as_ref().filter(|n| !n.asset.is_empty())?;
+        let np = self.nameplate.as_ref().filter(|n| !n.asset.is_empty())?;
         Some(match np.palette.as_deref()? {
             "crimson" => 0x900007,
             "berry" => 0x893A99,
@@ -476,6 +481,24 @@ impl User {
             "black" => 0x000000,
             _ => return None,
         })
+    }
+}
+
+impl User {
+    /// Verified app (bot) badge.
+    pub fn verified_bot(&self) -> bool {
+        self.bot && self.public_flags & (1 << 16) != 0
+    }
+
+    /// Still image of the user's nameplate, if they have one.
+    pub fn nameplate_url(&self) -> Option<String> {
+        self.collectibles.as_ref()?.nameplate_url()
+    }
+
+    /// The nameplate's palette colour (Discord's dark-theme background, 0xRRGGBB):
+    /// the tint behind the picture and the plated buttons' hover.
+    pub fn nameplate_color(&self) -> Option<u32> {
+        self.collectibles.as_ref()?.nameplate_color()
     }
 
     /// Colours of a Nitro display name style (gradient when there are two).
@@ -502,6 +525,7 @@ impl ProfileBadge {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ProfileMeta {
+    pub guild_id: Option<Id>,
     pub bio: Option<String>,
     pub pronouns: Option<String>,
     pub banner: Option<String>,
@@ -513,6 +537,7 @@ pub struct ProfileMeta {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ProfileEffectRef {
+    #[serde(deserialize_with = "null_default")]
     pub id: Id,
     /// The shop product the effect is (what its pictures are looked up by).
     pub sku_id: Option<Id>,
@@ -524,6 +549,14 @@ pub struct ProfileMember {
     pub nick: Option<String>,
     pub roles: Vec<Id>,
     pub joined_at: Option<String>,
+    /// Per-server avatar hash (overrides `user.avatar` in this server).
+    pub avatar: Option<String>,
+    /// Per-server banner hash (overrides `user.banner` / `user_profile.banner` in this server).
+    pub banner: Option<String>,
+    /// Per-server avatar decoration (overrides `user.avatar_decoration_data` in this server).
+    pub avatar_decoration_data: Option<AvatarDecoration>,
+    /// Per-server collectibles / nameplate (overrides `user.collectibles` in this server).
+    pub collectibles: Option<Collectibles>,
     /// The display name style they set for this server (replaces their own there).
     pub display_name_styles: Option<DisplayNameStyle>,
 }
@@ -663,6 +696,23 @@ impl AppInfo {
     }
 }
 
+/// CDN URL of a member's per-server avatar (`.gif` when `animated` and hash starts with `a_`).
+pub fn guild_avatar_url(guild: Id, user: Id, hash: &str, size: u32, animated: bool) -> String {
+    let ext = if animated && hash.starts_with("a_") { "gif" } else { "png" };
+    format!("https://cdn.discordapp.com/guilds/{guild}/users/{user}/avatars/{hash}.{ext}?size={size}")
+}
+
+/// CDN WebP URL of a member's per-server avatar (used for colour-palette extraction).
+pub fn guild_avatar_webp_url(guild: Id, user: Id, hash: &str, size: u32) -> String {
+    format!("https://cdn.discordapp.com/guilds/{guild}/users/{user}/avatars/{hash}.webp?size={size}")
+}
+
+/// CDN URL of a member's per-server banner (`.gif` when hash starts with `a_`, else `.png`).
+pub fn guild_banner_url(guild: Id, user: Id, hash: &str, size: u32) -> String {
+    let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+    format!("https://cdn.discordapp.com/guilds/{guild}/users/{user}/banners/{hash}.{ext}?size={size}")
+}
+
 impl UserProfile {
     fn pick<'a>(&'a self, f: impl Fn(&'a ProfileMeta) -> Option<&'a String>) -> Option<&'a str> {
         let nonempty = |s: Option<&'a String>| s.map(String::as_str).filter(|s| !s.trim().is_empty());
@@ -679,28 +729,86 @@ impl UserProfile {
         self.pick(|m| m.pronouns.as_ref())
     }
 
+    /// Effective banner URL (using `guild_member_profile.guild_id` if present).
     pub fn banner_url(&self) -> Option<String> {
+        self.banner_url_for(None)
+    }
+
+    /// Effective banner URL for `guild`: checks `guild_member_profile.banner` and
+    /// `guild_member.banner` first (formatted with the guild-member banner CDN path),
+    /// falling back to the global `user_profile.banner` / `user.banner`.
+    pub fn banner_url_for(&self, guild: Option<Id>) -> Option<String> {
+        let gid = guild.or_else(|| self.guild_member_profile.as_ref().and_then(|p| p.guild_id));
+        let guild_hash = self
+            .guild_member_profile
+            .as_ref()
+            .and_then(|p| p.banner.as_deref())
+            .filter(|h| !h.is_empty())
+            .or_else(|| self.guild_member.as_ref().and_then(|m| m.banner.as_deref()).filter(|h| !h.is_empty()));
+        if let (Some(g), Some(hash)) = (gid, guild_hash) {
+            return Some(guild_banner_url(g, self.user.id, hash, 600));
+        }
         let hash = self
             .user_profile
             .as_ref()
-            .and_then(|p| p.banner.clone())
-            .or_else(|| self.user.banner.clone())?;
+            .and_then(|p| p.banner.as_deref())
+            .filter(|h| !h.is_empty())
+            .or_else(|| self.user.banner.as_deref().filter(|h| !h.is_empty()))?;
         let ext = if hash.starts_with("a_") { "gif" } else { "png" };
         Some(format!("https://cdn.discordapp.com/banners/{}/{}.{ext}?size=600", self.user.id, hash))
     }
 
     pub fn accent_color(&self) -> Option<u32> {
-        self.user_profile.as_ref().and_then(|p| p.accent_color).or(self.user.accent_color)
+        self.guild_member_profile
+            .as_ref()
+            .and_then(|p| p.accent_color)
+            .or_else(|| self.user_profile.as_ref().and_then(|p| p.accent_color))
+            .or(self.user.accent_color)
+    }
+
+    /// Per-server avatar hash from `guild_member`, if set.
+    pub fn guild_avatar_hash(&self) -> Option<&str> {
+        self.guild_member.as_ref()?.avatar.as_deref().filter(|h| !h.is_empty())
+    }
+
+    /// Effective avatar URL for this profile (per-server avatar when present, else global / default).
+    pub fn avatar_url(&self, guild: Option<Id>, size: u32, animated: bool) -> String {
+        let gid = guild.or_else(|| self.guild_member_profile.as_ref().and_then(|p| p.guild_id));
+        if animated {
+            self.user.guild_avatar_animated(gid, self.guild_avatar_hash(), size)
+        } else {
+            self.user.guild_avatar_or_default(gid, self.guild_avatar_hash(), size)
+        }
+    }
+
+    /// Effective avatar decoration (per-server `guild_member` override before global `user`).
+    pub fn avatar_decoration(&self) -> Option<&AvatarDecoration> {
+        self.guild_member
+            .as_ref()
+            .and_then(|m| m.avatar_decoration_data.as_ref())
+            .filter(|d| !d.asset.is_empty())
+            .or_else(|| self.user.avatar_decoration_data.as_ref().filter(|d| !d.asset.is_empty()))
+    }
+
+    /// Effective collectibles (per-server `guild_member` override before global `user`).
+    pub fn collectibles(&self) -> Option<&Collectibles> {
+        self.guild_member
+            .as_ref()
+            .and_then(|m| m.collectibles.as_ref())
+            .filter(|c| c.nameplate.as_ref().is_some_and(|n| !n.asset.is_empty()))
+            .or_else(|| self.user.collectibles.as_ref())
     }
 
     /// Nitro profile theme (primary, accent).
     pub fn theme_colors(&self) -> Option<(u32, u32)> {
-        let c = self
-            .guild_member_profile
+        let pick = |p: &ProfileMeta| {
+            let c = p.theme_colors.as_deref().filter(|c| !c.is_empty())?;
+            Some((*c.first()?, *c.get(1).or(c.first())?))
+        };
+        self.guild_member_profile
             .as_ref()
-            .and_then(|p| p.theme_colors.clone())
-            .or_else(|| self.user_profile.as_ref().and_then(|p| p.theme_colors.clone()))?;
-        Some((*c.first()?, *c.get(1).or(c.first())?))
+            .and_then(pick)
+            .or_else(|| self.user_profile.as_ref().and_then(pick))
     }
 
     /// "Game Collection": favourite games first, then current, then played.
@@ -720,12 +828,14 @@ impl UserProfile {
 
     /// Nitro profile effect (the animated overlay on the card).
     pub fn profile_effect(&self) -> Option<Id> {
+        let pick = |p: &ProfileMeta| {
+            let e = p.profile_effect.as_ref()?;
+            e.sku_id.filter(|id| id.0 != 0).or(Some(e.id)).filter(|id| id.0 != 0)
+        };
         self.guild_member_profile
             .as_ref()
-            .and_then(|p| p.profile_effect.as_ref())
-            .or_else(|| self.user_profile.as_ref().and_then(|p| p.profile_effect.as_ref()))
-            .map(|e| e.sku_id.unwrap_or(e.id))
-            .filter(|id| id.0 != 0)
+            .and_then(pick)
+            .or_else(|| self.user_profile.as_ref().and_then(pick))
     }
 }
 
@@ -881,6 +991,28 @@ impl User {
             Some(h) if h.starts_with("a_") => format!("https://cdn.discordapp.com/avatars/{}/{h}.gif?size={size}", self.id),
             _ => self.avatar_or_default(size),
         }
+    }
+
+    /// Guild-specific avatar if `(guild, member_avatar)` are both present and non-empty,
+    /// else the user's global avatar (`None` if neither is set).
+    pub fn guild_avatar_url(&self, guild: Option<Id>, member_avatar: Option<&str>, size: u32) -> Option<String> {
+        if let (Some(g), Some(hash)) = (guild, member_avatar.filter(|h| !h.is_empty())) {
+            return Some(guild_avatar_url(g, self.id, hash, size, false));
+        }
+        self.avatar_url(size)
+    }
+
+    /// Guild-specific avatar if present, else global avatar, else Discord's default avatar.
+    pub fn guild_avatar_or_default(&self, guild: Option<Id>, member_avatar: Option<&str>, size: u32) -> String {
+        self.guild_avatar_url(guild, member_avatar, size).unwrap_or_else(|| self.avatar_or_default(size))
+    }
+
+    /// Animated guild-specific avatar (`a_` hash as GIF) if present, else animated global / default avatar.
+    pub fn guild_avatar_animated(&self, guild: Option<Id>, member_avatar: Option<&str>, size: u32) -> String {
+        if let (Some(g), Some(hash)) = (guild, member_avatar.filter(|h| !h.is_empty())) {
+            return guild_avatar_url(g, self.id, hash, size, true);
+        }
+        self.avatar_animated(size)
     }
 }
 
@@ -1128,6 +1260,10 @@ pub struct ForumTag {
 pub struct PartialMember {
     pub nick: Option<String>,
     pub roles: Vec<Id>,
+    pub avatar: Option<String>,
+    pub banner: Option<String>,
+    pub avatar_decoration_data: Option<AvatarDecoration>,
+    pub collectibles: Option<Collectibles>,
     pub display_name_styles: Option<DisplayNameStyle>,
 }
 
@@ -1746,5 +1882,149 @@ mod activity_tests {
         assert_eq!(a.asset_url("123").as_deref(), Some("https://cdn.discordapp.com/app-assets/7/123.png?size=160"));
         assert_eq!(a.asset_url("https://ip-logger.example/pixel.png"), None);
         assert_eq!(a.asset_url("http://ip-logger.example/pixel.png"), None);
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn guild_profile_overrides_global_avatar_banner_decoration_and_effect() {
+        let p: UserProfile = serde_json::from_value(json!({
+            "user": {
+                "id": "42",
+                "username": "alice",
+                "avatar": "global_av",
+                "banner": "global_bn",
+                "accent_color": 0x112233,
+                "avatar_decoration_data": { "asset": "a_global_deco", "sku_id": "100" },
+                "collectibles": { "nameplate": { "asset": "nameplates/global/", "palette": "sky" } }
+            },
+            "user_profile": {
+                "bio": "global bio",
+                "banner": "global_prof_bn",
+                "accent_color": 0x223344,
+                "profile_effect": { "id": "500" }
+            },
+            "guild_member_profile": {
+                "guild_id": "999",
+                "bio": "server bio",
+                "banner": "a_srv_bn",
+                "accent_color": 0xAABBCC,
+                "profile_effect": { "id": "600", "sku_id": "601" }
+            },
+            "guild_member": {
+                "nick": "ServerAlice",
+                "roles": ["1"],
+                "avatar": "a_srv_av",
+                "banner": "fallback_srv_bn",
+                "avatar_decoration_data": { "asset": "a_srv_deco", "sku_id": "200" },
+                "collectibles": { "nameplate": { "asset": "nameplates/srv/", "palette": "violet" } }
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            p.banner_url().as_deref(),
+            Some("https://cdn.discordapp.com/guilds/999/users/42/banners/a_srv_bn.gif?size=600")
+        );
+        assert_eq!(
+            p.banner_url_for(Some(Id(999))).as_deref(),
+            Some("https://cdn.discordapp.com/guilds/999/users/42/banners/a_srv_bn.gif?size=600")
+        );
+        assert_eq!(p.accent_color(), Some(0xAABBCC));
+        assert_eq!(p.profile_effect(), Some(Id(601)));
+        assert_eq!(p.guild_avatar_hash(), Some("a_srv_av"));
+        assert_eq!(
+            p.avatar_url(Some(Id(999)), 160, true),
+            "https://cdn.discordapp.com/guilds/999/users/42/avatars/a_srv_av.gif?size=160"
+        );
+        assert_eq!(
+            p.avatar_url(Some(Id(999)), 160, false),
+            "https://cdn.discordapp.com/guilds/999/users/42/avatars/a_srv_av.png?size=160"
+        );
+        assert_eq!(p.avatar_decoration().map(|d| d.asset.as_str()), Some("a_srv_deco"));
+        assert_eq!(
+            p.collectibles().and_then(|c| c.nameplate_url()).as_deref(),
+            Some("https://cdn.discordapp.com/assets/collectibles/nameplates/srv/static.png")
+        );
+    }
+
+    #[test]
+    fn guild_profile_falls_back_to_global_when_overrides_absent() {
+        let p: UserProfile = serde_json::from_value(json!({
+            "user": {
+                "id": "42",
+                "username": "alice",
+                "avatar": "global_av",
+                "accent_color": 0x112233,
+                "avatar_decoration_data": { "asset": "global_deco" }
+            },
+            "user_profile": {
+                "banner": "global_bn",
+                "profile_effect": { "id": "500" }
+            },
+            "guild_member_profile": {
+                "guild_id": "999",
+                "banner": null,
+                "profile_effect": null
+            },
+            "guild_member": {
+                "nick": null,
+                "avatar": null,
+                "banner": null,
+                "avatar_decoration_data": null
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            p.banner_url_for(Some(Id(999))).as_deref(),
+            Some("https://cdn.discordapp.com/banners/42/global_bn.png?size=600")
+        );
+        assert_eq!(p.accent_color(), Some(0x112233));
+        assert_eq!(p.profile_effect(), Some(Id(500)));
+        assert_eq!(p.guild_avatar_hash(), None);
+        assert_eq!(
+            p.avatar_url(Some(Id(999)), 160, true),
+            "https://cdn.discordapp.com/avatars/42/global_av.png?size=160"
+        );
+        assert_eq!(p.avatar_decoration().map(|d| d.asset.as_str()), Some("global_deco"));
+    }
+
+    #[test]
+    fn guild_member_banner_used_when_guild_member_profile_banner_missing() {
+        let p: UserProfile = serde_json::from_value(json!({
+            "user": { "id": "42", "username": "alice", "banner": "global_bn" },
+            "guild_member": { "banner": "member_only_bn" }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            p.banner_url_for(Some(Id(777))).as_deref(),
+            Some("https://cdn.discordapp.com/guilds/777/users/42/banners/member_only_bn.png?size=600")
+        );
+    }
+
+    #[test]
+    fn empty_guild_effect_and_theme_colors_fall_back_to_global() {
+        let p: UserProfile = serde_json::from_value(json!({
+            "user": { "id": "42", "username": "alice" },
+            "user_profile": {
+                "theme_colors": [0x111111, 0x222222],
+                "profile_effect": { "id": "500" }
+            },
+            "guild_member_profile": {
+                "guild_id": "999",
+                "theme_colors": [],
+                "profile_effect": { "id": null }
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(p.theme_colors(), Some((0x111111, 0x222222)));
+        assert_eq!(p.profile_effect(), Some(Id(500)));
     }
 }

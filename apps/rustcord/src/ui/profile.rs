@@ -609,20 +609,41 @@ impl RustCord {
     }
 
     /// Which cached profile to show for `user` in `guild`: that exact one,
-    /// else the same person's global or another server's profile.
+    /// else (for a server profile while it loads) their global profile. Never
+    /// another server's profile, so guild-specific banners, effects, themes,
+    /// pronouns and bios never leak across servers or into DMs.
     fn profile_key_for(&self, user: Id, guild: Option<Id>) -> Option<(Id, Option<Id>)> {
         let ok = |k: &(Id, Option<Id>)| self.profiles.get(k).is_some_and(|r| r.is_ok());
         if ok(&(user, guild)) {
             return Some((user, guild));
         }
-        if ok(&(user, None)) {
+        if guild.is_some() && ok(&(user, None)) {
             return Some((user, None));
         }
-        self.profiles.iter().find(|((u, _), r)| *u == user && r.is_ok()).map(|(k, _)| *k)
+        None
     }
 
     pub(crate) fn profile_for(&self, user: Id, guild: Option<Id>) -> Option<&discord::model::UserProfile> {
         self.profiles.get(&self.profile_key_for(user, guild)?).and_then(|r| r.as_ref().ok())
+    }
+
+    /// Effective banner URL for `user` in `guild`: prefers `exact`'s banner
+    /// (which already picks per-server over global), else any cached per-server
+    /// banner from `store.members` while loading, else `profile`'s banner.
+    fn profile_banner_url(
+        &self,
+        user: Id,
+        guild: Option<Id>,
+        exact: Option<&discord::model::UserProfile>,
+        profile: Option<&discord::model::UserProfile>,
+    ) -> Option<String> {
+        if let Some(p) = exact {
+            return p.banner_url_for(guild);
+        }
+        if let (Some(g), Some(h)) = (guild, self.store.member_banner(guild, user)) {
+            return Some(discord::model::guild_banner_url(g, user, h, 600));
+        }
+        profile.and_then(|p| p.banner_url_for(guild))
     }
 
     /// The raw (undimmed) theme colours: (primary, accent).
@@ -1098,8 +1119,8 @@ impl RustCord {
         let expandable = kind != CardKind::Full;
         let data = self.profiles.get(&(user.id, guild));
         // While this server's profile loads, show what RustCord already knows about
-        // them (banner, bio, badges, theme from another server or their
-        // global profile) instead of an empty card; roles wait for the real one.
+        // them (their global profile plus cached server member fields) instead
+        // of an empty card; roles wait for the real one.
         let exact = data.and_then(|r| r.as_ref().ok());
         let profile = exact.or_else(|| self.profile_for(user.id, guild));
         // Prefer the profile's user object but keep cosmetics the message had.
@@ -1111,12 +1132,17 @@ impl RustCord {
         if user.primary_guild.is_none() {
             user.primary_guild = original.primary_guild.clone();
         }
+        if user.collectibles.is_none() {
+            user.collectibles = original.collectibles.clone();
+        }
         let is_me = Some(user.id) == self.store.me_id();
         let member = exact.and_then(|p| p.guild_member.clone());
         // In a server the name wears the style they set for that server.
         if let Some(style) = member.as_ref().and_then(|m| m.display_name_styles.clone()).or_else(|| self.store.member_style(guild, user.id).cloned()) {
             user.display_name_styles = Some(style);
         }
+        let member_avatar = member.as_ref().and_then(|m| m.avatar.as_deref());
+        let member_deco = member.as_ref().and_then(|m| m.avatar_decoration_data.as_ref());
 
         ui.set_width(w);
         // Banner.
@@ -1133,17 +1159,18 @@ impl RustCord {
             _ => (8.0 - inset).max(0.0),
         };
         let top = Rounding { nw: corner, ne: corner, sw: 0.0, se: 0.0 };
+        let palette_uri = self.avatar_palette_url_in(&user, guild, member_avatar);
         let banner_color = profile
             .and_then(|p| p.accent_color())
             .map(rgb)
             .or_else(|| profile.and_then(|p| p.theme_colors().filter(|_| super::PROFILE_THEMES.load(std::sync::atomic::Ordering::Relaxed))).map(|(a, _)| rgb(a)))
             // Discord: the avatar's dominant colour (its 128 px WebP), dark
             // grey (primary-800) until that's known.
-            .or_else(|| avatar_palette(ui.ctx(), &user))
+            .or_else(|| avatar_palette(ui.ctx(), &palette_uri))
             .unwrap_or(Color32::from_rgb(0x1e, 0x1f, 0x22));
         ui.painter().rect_filled(banner, top, banner_color);
         // (Not clickable: Discord's banners open nothing, on any card.)
-        if let Some(url) = profile.and_then(|p| p.banner_url()) {
+        if let Some(url) = self.profile_banner_url(user.id, guild, exact, profile) {
             super::paint_cover(ui, banner, &super::anim(&url), top);
         }
         // Round buttons in the banner's corner: Friend / Add Friend (other
@@ -1177,7 +1204,7 @@ impl RustCord {
         };
         let av = Rect::from_min_size(av_min, vec2(av_size, av_size));
         ui.painter().circle_filled(av.center(), av_size / 2.0 + 6.0, bg);
-        paint_avatar(ui, av, Some(super::anim(&user.avatar_animated(160))), user.display_name());
+        paint_avatar(ui, av, Some(self.avatar_uri_with(&user, guild, member_avatar, 160, true)), user.display_name());
         // Like Discord: in a small card the avatar opens the full profile;
         // in the full profile it shows the picture.
         let av_resp = ui.interact(av, egui::Id::new(("avatar_zoom", user.id.0, expandable, kind as u8)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1189,12 +1216,12 @@ impl RustCord {
             if expandable {
                 out.expand = true;
             } else {
-                let big = user.avatar_animated(1024);
+                let big = self.avatar_cdn_url_in(&user, guild, member_avatar, 1024);
                 out.view = Some(crate::features::MediaView { image: big.clone(), video: None, link: big, size: Some((1024.0, 1024.0)) });
             }
         }
         // Profiles always play the decoration, like Discord's.
-        if let Some(deco) = super::decoration_uri(&user, true) {
+        if let Some(deco) = self.decoration_uri_in(&user, guild, member_deco, true) {
             egui::Image::new(deco).paint_at(ui, av.expand(av.width() * 0.1));
         }
         let dot = av_size * 0.1;
@@ -2376,8 +2403,11 @@ impl RustCord {
         let t = self.theme.clone();
         let is_me = Some(user.id) == self.store.me_id();
         let blocked = self.store.relationships.get(&user.id).is_some_and(|r| r.kind == 2);
-        let profile = self.profile_for(user.id, guild);
-        let banner = profile.and_then(|p| p.banner_url()).map(|u| u.replace("size=600", "size=1024"));
+        let exact = self.profiles.get(&(user.id, guild)).and_then(|r| r.as_ref().ok());
+        let profile = exact.or_else(|| self.profile_for(user.id, guild));
+        let banner = self.profile_banner_url(user.id, guild, exact, profile).map(|u| u.replace("size=600", "size=1024"));
+        let member_avatar = exact.and_then(|p| p.guild_avatar_hash());
+        let effective_user = profile.map(|p| &p.user).filter(|u| !u.username.is_empty()).unwrap_or(&user);
         // Servers you may invite people to and they aren't in already.
         let shared: Vec<Id> = profile.map(|p| p.mutual_guilds.iter().map(|g| g.id).collect()).unwrap_or_default();
         let servers: Vec<(Id, String)> = if is_me || user.bot {
@@ -2477,8 +2507,8 @@ impl RustCord {
                             };
                             copy(ui, "Copy User ID", user.id.to_string(), "User ID copied.");
                             copy(ui, "Copy Profile Link", format!("https://discord.com/users/{}", user.id), "Profile link copied.");
-                            if user.avatar.is_some() {
-                                copy(ui, "Copy Avatar Image Link", user.avatar_animated(1024), "Avatar link copied.");
+                            if self.member_avatar_hash(effective_user.id, guild, member_avatar).is_some() || effective_user.avatar.is_some() {
+                                copy(ui, "Copy Avatar Image Link", self.avatar_cdn_url_in(effective_user, guild, member_avatar, 1024), "Avatar link copied.");
                             }
                             if let Some(b) = &banner {
                                 copy(ui, "Copy Banner Image Link", b.clone(), "Banner link copied.");
@@ -3096,7 +3126,7 @@ impl RustCord {
                     let mut shapes = Vec::new();
                     fade_rrect(&mut shapes, modal, corner, 300.0, theme::modal_shade(base, dark, 0.8), theme::modal_shade(base, dark, 0.2));
                     ui.painter().extend(shapes);
-                    if let Some(banner) = profile.as_ref().and_then(|p| p.banner_url()) {
+                    if let Some(banner) = self.profile_banner_url(user.id, guild, profile.as_ref(), self.profile_for(user.id, guild)) {
                         paint_backdrop(ui, modal, corner, &banner, if dark { 0.3 } else { 0.4 });
                     }
                 }
@@ -3577,7 +3607,13 @@ impl RustCord {
         let data = self.profiles.get(&(user.id, guild));
         let profile = data.and_then(|r| r.as_ref().ok()).cloned();
         let loading = data.is_none();
-        let u = profile.as_ref().map(|p| p.user.clone()).filter(|u| !u.username.is_empty()).unwrap_or_else(|| user.clone());
+        let fallback = profile.as_ref().or_else(|| self.profile_for(user.id, guild));
+        let u = fallback.map(|p| p.user.clone()).filter(|u| !u.username.is_empty()).unwrap_or_else(|| user.clone());
+        let member_avatar = profile.as_ref().and_then(|p| p.guild_avatar_hash());
+        let member_deco = profile.as_ref().and_then(|p| p.guild_member.as_ref()).and_then(|m| m.avatar_decoration_data.as_ref());
+        let banner_url = self.profile_banner_url(u.id, guild, profile.as_ref(), fallback);
+        let banner_accent = fallback.and_then(|p| p.accent_color());
+        let effect = self.want_profile_effect(user.id, guild);
         let modal = Rect::from_center_size(screen.center(), vec2(600.0_f32.min(screen.width() - 40.0), (screen.height() - 80.0).min(620.0)));
         let bg = self.card_background(user.id, guild);
         let inset = self.card_inset(user.id, guild);
@@ -3595,10 +3631,10 @@ impl RustCord {
             // Banner.
             let banner = Rect::from_min_max(modal.min + vec2(inset, inset), pos2(modal.right() - inset, modal.top() + 212.0));
             let corner = Rounding { nw: 12.0 - inset, ne: 12.0 - inset, sw: 0.0, se: 0.0 };
-            let color = profile.as_ref().and_then(|p| p.accent_color()).map(rgb).unwrap_or_else(|| crate::style::color_for(u.display_name()));
+            let color = banner_accent.map(rgb).unwrap_or_else(|| crate::style::color_for(u.display_name()));
             ui.painter().rect_filled(banner, corner, color);
-            if let Some(url) = profile.as_ref().and_then(|p| p.banner_url()) {
-                super::paint_cover(ui, banner, &super::anim(&url), corner);
+            if let Some(url) = &banner_url {
+                super::paint_cover(ui, banner, &super::anim(url), corner);
             }
             // Close, over the banner.
             let x = Rect::from_center_size(pos2(banner.right() - 24.0, banner.top() + 24.0), vec2(30.0, 30.0));
@@ -3609,10 +3645,13 @@ impl RustCord {
             // Avatar half over the banner.
             let av = Rect::from_center_size(pos2(banner.left() + 24.0 + 60.0, banner.bottom()), vec2(120.0, 120.0));
             ui.painter().circle_filled(av.center(), 66.0, bg);
-            paint_avatar(ui, av, Some(super::anim(&u.avatar_animated(240))), u.display_name());
+            paint_avatar(ui, av, Some(self.avatar_uri_with(&u, guild, member_avatar, 240, true)), u.display_name());
             if ui.interact(av, egui::Id::new(("bot_avatar", u.id.0)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                let big = u.avatar_animated(1024);
+                let big = self.avatar_cdn_url_in(&u, guild, member_avatar, 1024);
                 view = Some(crate::features::MediaView { image: big.clone(), video: None, link: big, size: Some((1024.0, 1024.0)) });
+            }
+            if let Some(deco) = self.decoration_uri_in(&u, guild, member_deco, true) {
+                egui::Image::new(deco).paint_at(ui, av.expand(av.width() * 0.1));
             }
             paint_status_dot(ui, av.right_bottom() - vec2(18.0, 18.0), 12.0, self.store.dot_status(u.id), bg);
             // Message and Add App, right-aligned under the banner.
@@ -3631,6 +3670,7 @@ impl RustCord {
 
             // Name, username, tabs, content.
             let body = Rect::from_min_max(pos2(modal.left() + 24.0, banner.bottom() + 70.0), pos2(modal.right() - 24.0, modal.bottom() - 20.0));
+            {
             let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
             let ui = &mut bui;
             ui.spacing_mut().item_spacing.y = 4.0;
@@ -3709,6 +3749,11 @@ impl RustCord {
                     });
                 }
             });
+            }
+            if let Some(sku) = effect {
+                let hovered = ui.rect_contains_pointer(modal);
+                self.paint_profile_effect(ui, modal.shrink(inset), sku, opened, CardKind::Full as u8, hovered);
+            }
         });
         for a in actions {
             if let UiAction::Reveal(id, k) = a {
@@ -3983,15 +4028,11 @@ fn group_thousands(n: u64) -> String {
 
 /// A user's avatar colour as Discord picks it for a banner-less profile
 /// (see `palette`); asks for the picture until it's decoded.
-fn avatar_palette(ctx: &egui::Context, user: &User) -> Option<Color32> {
-    let uri = match &user.avatar {
-        Some(h) => format!("https://cdn.discordapp.com/avatars/{}/{h}.webp?size=128", user.id),
-        None => user.avatar_or_default(128),
-    };
-    if let Some([r, g, b]) = crate::palette::get(&uri) {
+fn avatar_palette(ctx: &egui::Context, uri: &str) -> Option<Color32> {
+    if let Some([r, g, b]) = crate::palette::get(uri) {
         return Some(Color32::from_rgb(r, g, b));
     }
-    let _ = ctx.try_load_image(&uri, egui::SizeHint::default());
+    let _ = ctx.try_load_image(uri, egui::SizeHint::default());
     None
 }
 

@@ -662,7 +662,7 @@ impl RustCord {
                 None if (143..=145).contains(&vu64(e, "action_type")) => "AutoMod".to_string(),
                 None => "Someone".to_string(),
             };
-            super::super::paint_avatar(ui, av, user.map(|u| u.avatar_or_default(64)), &actor_name);
+            super::super::paint_avatar(ui, av, user.map(|u| self.avatar_uri_in(&u, Some(g), 64, false)), &actor_name);
 
             let mut parts = vec![(actor_name, true)];
             parts.extend(self.ss_audit_says(g, log, e).0);

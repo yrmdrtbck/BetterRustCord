@@ -528,7 +528,7 @@ impl RustCord {
                     Entry::User { user, nick } => {
                         let av = Rect::from_min_size(pos2(row.left() + 8.0, mid - 12.0), vec2(24.0, 24.0));
                         let shown = nick.as_deref().filter(|n| !n.is_empty()).unwrap_or_else(|| user.display_name());
-                        paint_avatar(ui, av, user.avatar_url(64), shown);
+                        paint_avatar(ui, av, Some(self.avatar_uri_in(user, guild, 64, false)), shown);
                         (av.right() + 8.0, shown.to_string(), t.header_primary, user_tag(user))
                     }
                     Entry::Role { name, color } => {

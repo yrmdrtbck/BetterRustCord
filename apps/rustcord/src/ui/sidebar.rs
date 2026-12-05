@@ -32,7 +32,11 @@ fn voice_tip_rows(store: &Store, guild: Id) -> Vec<TipRow> {
     let people = |ids: Vec<Id>| -> Vec<(Option<String>, String)> {
         ids.into_iter()
             .map(|u| match store.users.get(&u) {
-                Some(user) => (Some(user.avatar_or_default(48)), user.display_name().to_string()),
+                Some(user) => {
+                    let av = super::avatar_uri_with(user, Some(guild), store.member_avatar(Some(guild), u), 48, false);
+                    let name = store.nick_in(Some(guild), None, u).unwrap_or_else(|| user.display_name().to_string());
+                    (Some(av), name)
+                }
                 None => (None, String::new()),
             })
             .collect()
@@ -1451,7 +1455,7 @@ impl RustCord {
                                 ui.painter().rect_filled(row, 4.0, t.bg_hover);
                             }
                             let av = Rect::from_center_size(pos2(row.left() + 16.0, r.center().y), vec2(24.0, 24.0));
-                            paint_avatar(ui, av, user.as_ref().map(|u| u.avatar_or_default(48)), &uname);
+                            paint_avatar(ui, av, user.as_ref().map(|u| self.avatar_uri_in(u, Some(gid), 48, false)), &uname);
                             // Green ring while they talk (in the call you are in).
                             if self.is_speaking(uid) {
                                 ui.painter().circle_stroke(av.center(), av.width() / 2.0 + 1.0, Stroke::new(2.0_f32, Color32::from_rgb(0x23, 0xa5, 0x5a)));

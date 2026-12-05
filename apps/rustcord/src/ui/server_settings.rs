@@ -1747,12 +1747,13 @@ impl RustCord {
             (Target::Server(g), Page::Emoji) => self.ss_emoji(ui, t, st, acts, g),
             (Target::Server(g), Page::Bans) => self.ss_bans(ui, t, st, acts, g),
             (Target::Server(g), Page::Invites) => {
-                self.ss_invites(ui, t, st, acts, &tag_invites(g), &format!("/guilds/{g}/invites"), true)
+                self.ss_invites(ui, t, st, acts, Some(g), &tag_invites(g), &format!("/guilds/{g}/invites"), true)
             }
             (Target::Channel(c), Page::ChOverview) => self.ss_channel_overview(ui, t, st, c),
             (Target::Channel(c), Page::ChPerms) => self.ss_channel_perms(ui, t, st, acts, c, now),
             (Target::Channel(c), Page::ChInvites) => {
-                self.ss_invites(ui, t, st, acts, &tag_ch_invites(c), &format!("/channels/{c}/invites"), false)
+                let g = self.store.channels.get(&c).and_then(|ch| ch.guild_id);
+                self.ss_invites(ui, t, st, acts, g, &tag_ch_invites(c), &format!("/channels/{c}/invites"), false)
             }
             _ => {}
         }
@@ -2430,7 +2431,7 @@ impl RustCord {
 
                 if let Some(u) = &user {
                     let av = Rect::from_center_size(pos2(user_x + 12.0, row.center().y), vec2(24.0, 24.0));
-                    super::paint_avatar(ui, av, Some(u.avatar_or_default(64)), u.display_name());
+                    super::paint_avatar(ui, av, Some(self.avatar_uri_in(u, Some(g), 64, false)), u.display_name());
                     let p = ui.painter_at(Rect::from_min_max(pos2(av.right() + 8.0, row.top()), pos2(row.right() - 40.0, row.bottom())));
                     p.text(pos2(av.right() + 8.0, row.center().y), Align2::LEFT_CENTER, u.display_name(), FontId::proportional(14.0), t.text_normal);
                 }
@@ -2456,7 +2457,7 @@ impl RustCord {
     // ---- Server → Invites, Channel → Invites -------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
-    fn ss_invites(&self, ui: &mut Ui, t: &Theme, st: &Ss, acts: &mut Vec<Act>, tag: &str, path: &str, show_channel: bool) {
+    fn ss_invites(&self, ui: &mut Ui, t: &Theme, st: &Ss, acts: &mut Vec<Act>, guild: Option<Id>, tag: &str, path: &str, show_channel: bool) {
         title(ui, t, "Invites");
         help(ui, t, "Here's a list of all active invite links. You can revoke any one.");
         ui.add_space(20.0);
@@ -2487,7 +2488,7 @@ impl RustCord {
             let av = Rect::from_center_size(pos2(row.left() + 20.0, row.center().y), vec2(32.0, 32.0));
             let name = user.as_ref().map(|u| u.display_name().to_string()).unwrap_or_else(|| "Unknown".into());
             match &user {
-                Some(u) => super::paint_avatar(ui, av, Some(u.avatar_or_default(64)), &name),
+                Some(u) => super::paint_avatar(ui, av, Some(self.avatar_uri_in(u, guild, 64, false)), &name),
                 None => super::paint_avatar(ui, av, None, &name),
             }
             let p = ui.painter_at(Rect::from_min_max(row.min, pos2(row.left() + cols[1] - 8.0, row.bottom())));
@@ -2803,7 +2804,7 @@ impl RustCord {
             .filter_map(|((_, uid), m)| {
                 let u = self.store.users.get(uid)?;
                 let shown = m.nick.clone().unwrap_or_else(|| u.display_name().to_string());
-                Some((*uid, shown, u.username.clone(), u.avatar_or_default(48)))
+                Some((*uid, shown, u.username.clone(), self.avatar_uri_with(u, Some(g), m.avatar.as_deref(), 48, false)))
             })
             .collect();
         members.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));

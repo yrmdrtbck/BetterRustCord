@@ -929,7 +929,7 @@ impl RustCord {
 
             if let Some(u) = uploader(v) {
                 let av = Rect::from_center_size(pos2(user_x + 12.0, row.center().y), vec2(24.0, 24.0));
-                super::super::paint_avatar(ui, av, Some(u.avatar_or_default(64)), u.display_name());
+                super::super::paint_avatar(ui, av, Some(self.avatar_uri_in(&u, Some(g), 64, false)), u.display_name());
                 let p = ui.painter_at(Rect::from_min_max(pos2(av.right() + 8.0, row.top()), pos2(vol_x - 12.0, row.bottom())));
                 p.text(pos2(av.right() + 8.0, row.center().y), Align2::LEFT_CENTER, u.display_name(), FontId::proportional(14.0), t.text_normal);
             }
