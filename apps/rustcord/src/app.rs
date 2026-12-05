@@ -128,6 +128,35 @@ pub enum RailDrag {
     Folder(u64),
 }
 
+#[derive(Default)]
+pub(crate) struct SwitcherHistory(Vec<Id>);
+
+impl SwitcherHistory {
+    fn visit(&mut self, id: Id) {
+        self.0.retain(|&previous| previous != id);
+        self.0.push(id);
+    }
+
+    pub(crate) fn recent<T>(&self, available: impl FnMut(Id) -> Option<T>) -> Vec<T> {
+        self.0.iter().rev().copied().filter_map(available).take(4).collect()
+    }
+}
+
+#[cfg(test)]
+mod switcher_history_tests {
+    use super::{Id, SwitcherHistory};
+
+    #[test]
+    fn recent_returns_four_latest_distinct_available_visits() {
+        let mut history = SwitcherHistory::default();
+        for id in [1, 2, 3, 4, 5, 6, 3, 7] {
+            history.visit(Id(id));
+        }
+        let visible = |id| (!matches!(id, Id(7 | 5))).then_some(id);
+        assert_eq!(history.recent(visible), [3, 6, 4, 2].map(Id));
+    }
+}
+
 pub struct RustCord {
     pub ctx: egui::Context,
     pub backend: Backend,
@@ -262,7 +291,9 @@ pub struct RustCord {
     /// The "Manage Accounts" window.
     pub manage_accounts: Option<crate::ui::switch_accounts::ManageAccounts>,
     /// Quick switcher ("Find or start a conversation").
-    pub switcher: Option<String>,
+    pub switcher: Option<(String, usize)>,
+    /// Channels opened this account session.
+    pub(crate) switcher_history: SwitcherHistory,
     /// The embedded Discord login page, while open.
     pub login_view: Option<crate::login_view::LoginView>,
     /// A captcha Discord demanded for a message, waiting for the person to solve it.
@@ -664,6 +695,7 @@ impl RustCord {
             adding_account: false,
             manage_accounts: None,
             switcher: None,
+            switcher_history: SwitcherHistory::default(),
             login_view: None,
             captcha: None,
             login_opened_at: None,
@@ -1276,6 +1308,7 @@ impl RustCord {
 
     fn reset_session(&mut self) {
         self.store = Store::default();
+        self.switcher_history = SwitcherHistory::default();
         self.registry.clear();
         self.registry_asked.clear();
         self.registry_wanted.borrow_mut().clear();
@@ -2100,6 +2133,7 @@ impl RustCord {
         }
         self.current_channel = channel;
         if let Some(c) = channel {
+            self.switcher_history.visit(c);
             // Remembered as this server's (or Home's / Favourites') last channel
             // only if it's one of its own.
             let here = self.current_guild;

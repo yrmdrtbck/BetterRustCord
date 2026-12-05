@@ -49,8 +49,40 @@ pub(super) fn closed(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<Vec<Event>>(query_id()));
 }
 
-pub(super) fn draw_query(ui: &mut egui::Ui, query: &mut String) -> bool {
+#[derive(Default)]
+pub(super) struct QueryInput {
+    navigation: Vec<Key>,
+}
+
+impl QueryInput {
+    /// Choose from this pass's results. Report when the highlight needs scrolling into view.
+    pub(super) fn select(
+        self,
+        selected: &mut usize,
+        changed: bool,
+        len: usize,
+    ) -> (Option<usize>, bool) {
+        let old = *selected;
+        *selected = if changed {
+            0
+        } else {
+            old.min(len.saturating_sub(1))
+        };
+        for key in self.navigation {
+            match key {
+                Key::ArrowUp => *selected = selected.saturating_sub(1),
+                Key::ArrowDown => *selected = (*selected + 1).min(len.saturating_sub(1)),
+                Key::Enter => return ((len > 0).then_some(*selected), changed || *selected != old),
+                _ => unreachable!(),
+            }
+        }
+        (None, changed || *selected != old)
+    }
+}
+
+pub(super) fn draw_query(ui: &mut egui::Ui, query: &mut String) -> QueryInput {
     let id = query_id();
+    let mut input = QueryInput::default();
     let mut replayed = 0;
     // egui first lays a new window out invisibly with widgets disabled.
     // Deliver captured input on the first interactive pass.
@@ -60,11 +92,30 @@ pub(super) fn draw_query(ui: &mut egui::Ui, query: &mut String) -> bool {
         let queued = ui
             .data_mut(|d| d.remove_temp::<Vec<Event>>(id))
             .unwrap_or_default();
+        let queued: Vec<_> = queued
+            .into_iter()
+            .filter(|e| {
+                match e {
+                    Event::Key {
+                        key: key @ (Key::ArrowUp | Key::ArrowDown | Key::Enter),
+                        pressed,
+                        modifiers,
+                        ..
+                    } if modifiers.is_none() || *key == Key::Enter => {
+                        if *pressed {
+                            input.navigation.push(*key);
+                        }
+                        // Keep Enter in the edit replay so TextEdit stops at submission.
+                        *key == Key::Enter
+                    }
+                    _ => true,
+                }
+            })
+            .collect();
         replayed = queued.len();
         ui.input_mut(|i| i.events.splice(0..0, queued).for_each(drop));
         ui.memory_mut(|m| m.request_focus(id));
     }
-    let submit = !ui.is_sizing_pass() && ui.input(|i| i.key_pressed(Key::Enter));
     ui.add(
         TextEdit::singleline(query)
             .id(id)
@@ -78,7 +129,7 @@ pub(super) fn draw_query(ui: &mut egui::Ui, query: &mut String) -> bool {
     if replayed != 0 {
         ui.input_mut(|i| i.events.drain(..replayed).for_each(drop));
     }
-    submit
+    input
 }
 
 fn opened_id() -> Id {
@@ -95,6 +146,60 @@ pub(super) fn just_opened(ctx: &egui::Context) -> bool {
 mod tests {
     use super::*;
     use egui::{CentralPanel, Context, RawInput, Window};
+
+    #[test]
+    fn arrows_change_the_row_submitted_by_enter() {
+        let ctx = Context::default();
+        let mut query = String::new();
+        let mut selected = 0;
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (events, expected) in [
+            (vec![key(Key::ArrowUp), key(Key::Enter)], Some(0)),
+            (
+                vec![key(Key::ArrowDown), key(Key::ArrowDown), key(Key::Enter)],
+                Some(2),
+            ),
+            (vec![key(Key::ArrowDown), key(Key::Enter)], Some(2)),
+            (vec![key(Key::ArrowUp), key(Key::Enter)], Some(1)),
+            (vec![Event::Text("new".into()), key(Key::Enter)], Some(0)),
+        ] {
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    capture(ctx);
+                    CentralPanel::default().show(ctx, |ui| {
+                        let old = query.clone();
+                        let input = draw_query(ui, &mut query);
+                        assert_eq!(input.select(&mut selected, query != old, 3).0, expected);
+                    });
+                },
+            );
+        }
+        let _ = ctx.run(
+            RawInput {
+                events: vec![key(Key::Enter)],
+                ..Default::default()
+            },
+            |ctx| {
+                capture(ctx);
+                CentralPanel::default().show(ctx, |ui| {
+                    assert_eq!(
+                        draw_query(ui, &mut query).select(&mut selected, false, 0).0,
+                        None
+                    );
+                });
+            },
+        );
+    }
 
     #[test]
     fn opening_routes_same_frame_text_away_from_focused_composer() {
@@ -121,7 +226,7 @@ mod tests {
             assert!(ctx.memory(|m| m.has_focus(query_id())));
             Window::new("switcher").show(ctx, |ui| {
                 assert!(ctx.memory(|m| m.has_focus(query_id())));
-                assert!(!draw_query(ui, &mut query));
+                assert!(!draw_query(ui, &mut query).navigation.contains(&Key::Enter));
             });
         });
         let _ = ctx.run(RawInput::default(), |ctx| {
@@ -129,7 +234,7 @@ mod tests {
                 ui.add(TextEdit::singleline(&mut draft).id(composer));
             });
             Window::new("switcher").show(ctx, |ui| {
-                assert!(!draw_query(ui, &mut query));
+                assert!(!draw_query(ui, &mut query).navigation.contains(&Key::Enter));
             });
         });
         assert_eq!(query, "gen");
@@ -160,12 +265,12 @@ mod tests {
             // submit its own search when the switcher takes its focus.
             assert!(!ctx.input(|i| i.key_pressed(Key::Enter)));
             Window::new("switcher").show(ctx, |ui| {
-                assert!(!draw_query(ui, &mut query));
+                assert!(!draw_query(ui, &mut query).navigation.contains(&Key::Enter));
             });
         });
         let _ = ctx.run(RawInput::default(), |ctx| {
             Window::new("switcher").show(ctx, |ui| {
-                assert!(draw_query(ui, &mut query));
+                assert!(draw_query(ui, &mut query).navigation.contains(&Key::Enter));
                 assert_eq!(query, "general");
                 assert!(ui.input(|i| i.events.is_empty()));
             });
@@ -175,7 +280,7 @@ mod tests {
         let _ = ctx.run(RawInput::default(), |ctx| {
             assert!(!just_opened(ctx));
             Window::new("switcher").show(ctx, |ui| {
-                assert!(!draw_query(ui, &mut query));
+                assert!(!draw_query(ui, &mut query).navigation.contains(&Key::Enter));
                 assert_eq!(query, "general");
             });
         });

@@ -3918,7 +3918,7 @@ impl RustCord {
 
     pub(super) fn open_switcher(&mut self, ctx: &egui::Context) {
         super::switcher_input::opened(ctx);
-        self.switcher = Some(String::new());
+        self.switcher = Some((String::new(), 0));
     }
 
     pub(super) fn dismiss_switcher(&mut self, ctx: &egui::Context) {
@@ -3928,7 +3928,7 @@ impl RustCord {
     }
 
     pub fn switcher_ui(&mut self, ctx: &egui::Context) {
-        let Some(mut query) = self.switcher.take() else { return };
+        let Some((mut query, mut selected)) = self.switcher.take() else { return };
         let t = self.theme.clone();
 
         // (label, sub, avatar url, target)
@@ -3966,22 +3966,44 @@ impl RustCord {
             .fixed_size([560.0, 0.0])
             .frame(Frame::window(&ctx.style()).fill(t.bg_secondary).inner_margin(16.0).rounding(8.0))
             .show(ctx, |ui| {
-                ui.label(bold("Search for servers, channels or DMs").size(13.0).color(t.header_secondary));
-                ui.add_space(6.0);
-                let submit = super::switcher_input::draw_query(ui, &mut query);
+                let previous_query = query.clone();
+                let input = super::switcher_input::draw_query(ui, &mut query);
                 // Filter on this pass's text, including when Enter was pressed in the same pass.
                 let q = query.trim().to_lowercase();
-                items.retain(|(l, s, ..)| q.is_empty() || l.to_lowercase().contains(&q) || s.to_lowercase().contains(&q));
-                items.truncate(60);
-                if submit && !items.is_empty() {
-                    chosen = Some(0);
+                if q.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(bold("Previous Channels").size(13.0).color(t.header_secondary));
+                    // Intersect history with the current switchable channels/DMs;
+                    // stale or permission-hidden IDs never become rows.
+                    let mut available: std::collections::HashMap<_, _> = items.drain(..)
+                        .filter_map(|row| match row.3 {
+                            SwitchTo::Channel(id) => Some((id, row)),
+                            _ => None,
+                        })
+                        .collect();
+                    items = self.switcher_history.recent(|id| available.remove(&id));
+                    if items.is_empty() {
+                        ui.label(RichText::new("No previously visited channels yet").color(t.text_muted));
+                    }
+                } else {
+                    items.retain(|(l, s, ..)| l.to_lowercase().contains(&q) || s.to_lowercase().contains(&q));
+                    items.truncate(60);
                 }
+                let (submitted, reveal) = input.select(&mut selected, previous_query != query, items.len());
+                chosen = submitted;
                 ui.add_space(8.0);
-                ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                let row_height = 32.0;
+                let viewport_height = 6.0 * row_height + 5.0 * ui.spacing().item_spacing.y;
+                ScrollArea::vertical().max_height(viewport_height).show(ui, |ui| {
                     for (i, (label, sub, avatar, _)) in items.iter().enumerate() {
-                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::click());
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if resp.hovered() || (i == 0 && !q.is_empty()) {
+                        if reveal && i == selected {
+                            ui.scroll_to_rect(rect, None);
+                        }
+                        if i == selected {
+                            ui.painter().rect_filled(rect, 4.0, t.bg_selected);
+                        } else if resp.hovered() {
                             ui.painter().rect_filled(rect, 4.0, t.bg_hover);
                         }
                         let av = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(22.0, 22.0));
@@ -4023,7 +4045,7 @@ impl RustCord {
             return;
         }
         if !close {
-            self.switcher = Some(query);
+            self.switcher = Some((query, selected));
         }
     }
 }
