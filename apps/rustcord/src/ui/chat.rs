@@ -32,6 +32,7 @@ pub enum UiAction {
     React { channel: Id, msg: Id, emoji: ReactionEmoji },
     Reply { channel: Id, msg: Id },
     StartEdit { channel: Id, msg: Id },
+    Delete { channel: Id, msg: Id },
     Forward { channel: Id, msg: Id },
     OpenPicker { channel: Id, msg: Id, pos: Pos2 },
     OpenProfile { user: Box<User>, guild: Option<Id>, pos: Pos2 },
@@ -1262,6 +1263,7 @@ impl RustCord {
             }
             UiAction::Reply { channel, msg } => self.start_reply(channel, msg),
             UiAction::StartEdit { channel, msg } => self.start_edit(channel, msg),
+            UiAction::Delete { channel, msg } => self.delete_message(channel, msg),
             UiAction::Forward { channel, msg } => self.start_forward(channel, msg),
             UiAction::AudioToggle(url) => self.audio_toggle(&url),
             UiAction::AudioSeek(url, f) => self.audio.seek(&url, f),
@@ -2059,8 +2061,10 @@ impl RustCord {
             Forward,
             Edit,
             More,
+            Delete,
         }
         let t = &self.theme;
+        let mine = Some(m.author.id) == me;
         let live = !m.meta.deleted && !m.meta.pending && !m.meta.failed;
         let mut tools = Vec::new();
         let quick = self.quick_reactions(3);
@@ -2071,11 +2075,14 @@ impl RustCord {
             }
             tools.push(Tool::Reply);
             tools.push(Tool::Forward);
-            if Some(m.author.id) == me {
+            if mine {
                 tools.push(Tool::Edit);
             }
         }
         tools.push(Tool::More);
+        if mine && !m.meta.deleted && ui.input(|i| i.modifiers.shift) {
+            tools.push(Tool::Delete);
+        }
 
         const CELL: f32 = 32.0;
         let width = CELL * tools.len() as f32 + 4.0;
@@ -2123,6 +2130,10 @@ impl RustCord {
                 Tool::More => {
                     glyph(icon::MORE);
                     ("More", UiAction::OpenContext { channel: m.channel_id, msg: m.id, pos: cell.left_bottom() + vec2(-200.0, 4.0) })
+                }
+                Tool::Delete => {
+                    ui.painter().text(cell.center(), Align2::CENTER_CENTER, icon::DELETE, icon_font(18.0), t.danger);
+                    ("Delete Message", UiAction::Delete { channel: m.channel_id, msg: m.id })
                 }
             };
             if r.on_hover_text(tip).clicked() {
