@@ -277,7 +277,7 @@ impl RustCord {
 
     fn open_keyboard_combos(&mut self, ctx: &egui::Context) {
         self.shortcuts_open = true;
-        self.switcher = None;
+        self.dismiss_switcher(ctx);
         // Keys belong to the dialog now, not to a text box behind it.
         ctx.memory_mut(|m| {
             if let Some(id) = m.focused() {
@@ -336,11 +336,10 @@ impl RustCord {
                 Action::Reload => self.refresh(ctx),
                 Action::QuickSwitcher => {
                     if self.switcher.is_some() {
-                        self.switcher = None;
+                        self.dismiss_switcher(ctx);
                     } else if !other_dialog_up(ctx) {
                         self.shortcuts_open = false;
-                        ctx.data_mut(|d| d.insert_temp(egui::Id::new("switcher_opened"), ctx.cumulative_pass_nr()));
-                        self.switcher = Some(String::new());
+                        self.open_switcher(ctx);
                     }
                 }
                 Action::Settings => {
@@ -348,7 +347,7 @@ impl RustCord {
                         self.close_settings(ctx);
                     } else if !other_dialog_up(ctx) {
                         self.shortcuts_open = false;
-                        self.switcher = None;
+                        self.dismiss_switcher(ctx);
                         self.settings_open = true;
                     }
                 }
@@ -375,6 +374,9 @@ impl RustCord {
         }
         if self.zoom_unsaved.is_some() {
             ctx.request_repaint_after(ZOOM_SAVE_DELAY);
+        }
+        if self.switcher.is_some() {
+            super::switcher_input::capture(ctx);
         }
     }
 

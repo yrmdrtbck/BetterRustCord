@@ -3916,10 +3916,20 @@ impl RustCord {
         }
     }
 
+    pub(super) fn open_switcher(&mut self, ctx: &egui::Context) {
+        super::switcher_input::opened(ctx);
+        self.switcher = Some(String::new());
+    }
+
+    pub(super) fn dismiss_switcher(&mut self, ctx: &egui::Context) {
+        if self.switcher.take().is_some() {
+            super::switcher_input::closed(ctx);
+        }
+    }
+
     pub fn switcher_ui(&mut self, ctx: &egui::Context) {
         let Some(mut query) = self.switcher.take() else { return };
         let t = self.theme.clone();
-        let q = query.trim().to_lowercase();
 
         // (label, sub, avatar url, target)
         let mut items: Vec<(String, String, Option<String>, SwitchTo)> = Vec::new();
@@ -3945,8 +3955,6 @@ impl RustCord {
                 }
             }
         }
-        items.retain(|(l, s, ..)| q.is_empty() || l.to_lowercase().contains(&q) || s.to_lowercase().contains(&q));
-        items.truncate(60);
 
         let mut chosen: Option<usize> = None;
         let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
@@ -3960,9 +3968,12 @@ impl RustCord {
             .show(ctx, |ui| {
                 ui.label(bold("Search for servers, channels or DMs").size(13.0).color(t.header_secondary));
                 ui.add_space(6.0);
-                let r = ui.add(TextEdit::singleline(&mut query).hint_text("Where would you like to go?").desired_width(f32::INFINITY).font(FontId::proportional(18.0)).margin(vec2(10.0, 10.0)));
-                r.request_focus();
-                if ui.input(|i| i.key_pressed(Key::Enter)) && !items.is_empty() {
+                let submit = super::switcher_input::draw_query(ui, &mut query);
+                // Filter on this pass's text, including when Enter was pressed in the same pass.
+                let q = query.trim().to_lowercase();
+                items.retain(|(l, s, ..)| q.is_empty() || l.to_lowercase().contains(&q) || s.to_lowercase().contains(&q));
+                items.truncate(60);
+                if submit && !items.is_empty() {
                     chosen = Some(0);
                 }
                 ui.add_space(8.0);
@@ -3988,13 +3999,15 @@ impl RustCord {
                 });
                 // The click on "Find or start a conversation" that opened this is still
                 // this frame's click: it used to close the switcher at once.
-                let opened = ui.data(|d| d.get_temp::<u64>(egui::Id::new("switcher_opened"))).unwrap_or(0);
-                let fresh = ui.ctx().cumulative_pass_nr() <= opened + 1;
+                let fresh = super::switcher_input::just_opened(ui.ctx());
                 if !fresh && ui.input(|i| i.pointer.any_click()) && !ui.rect_contains_pointer(ui.max_rect()) {
                     close = true;
                 }
             });
 
+        if close || chosen.is_some() {
+            super::switcher_input::closed(ctx);
+        }
         if let Some(i) = chosen {
             match items.swap_remove(i).3 {
                 SwitchTo::Channel(id) => {
@@ -4005,6 +4018,8 @@ impl RustCord {
                 SwitchTo::User(id) => self.open_dm_with(id, String::new()),
                 SwitchTo::Guild(id) => self.select_guild(Some(id)),
             }
+            // The new channel's composer should accept the very next key.
+            self.compose.focus_composer = self.current_channel.is_some();
             return;
         }
         if !close {

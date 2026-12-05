@@ -3742,7 +3742,7 @@ impl RustCord {
         self.schedule_bar(ui, ch);
 
         let id = egui::Id::new(("composer", ch.0));
-        if std::mem::take(&mut self.compose.focus_composer) {
+        if self.switcher.is_none() && std::mem::take(&mut self.compose.focus_composer) {
             ui.memory_mut(|m| m.request_focus(id));
         }
         let focused = ui.memory(|m| m.has_focus(id));
@@ -4178,6 +4178,7 @@ impl RustCord {
         let nothing_focused = ui.memory(|m| m.focused().is_none()) && self.compose.blurred != Some(ch);
         let overlay = self.settings_open
             || self.shortcuts_open
+            || self.switcher.is_some()
             || self.server_settings_is_open()
             || self.full_profile.is_some()
             || self.quest_video.is_some()

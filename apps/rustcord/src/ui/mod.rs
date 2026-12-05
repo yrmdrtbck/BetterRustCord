@@ -33,6 +33,7 @@ pub mod tag_adopt;
 mod settings;
 mod settings_icons;
 mod shortcuts;
+mod switcher_input;
 mod brand_icons;
 mod sidebar;
 mod typing_fx;

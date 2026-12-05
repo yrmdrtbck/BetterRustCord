@@ -1094,10 +1094,7 @@ impl RustCord {
             }
         }
         if open_switcher {
-            // (Remember the frame: the click that opened it is not a click outside it.)
-            let pass = ui.ctx().cumulative_pass_nr();
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("switcher_opened"), pass));
-            self.switcher = Some(String::new());
+            self.open_switcher(ui.ctx());
         }
         if self.server_menu.is_some_and(|(g, _)| Some(g) != real_guild) {
             self.server_menu = None;
