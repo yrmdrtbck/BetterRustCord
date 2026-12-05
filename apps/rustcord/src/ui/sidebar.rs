@@ -310,50 +310,51 @@ struct RowExtras {
     private: bool,
     can_invite: bool,
     can_edit: bool,
+    can_open_chat: bool,
 }
 
 struct RowOut {
     resp: Response,
     invite: bool,
     edit: bool,
+    open_chat: bool,
 }
 
 fn channel_row_ex(ui: &mut Ui, t: &Theme, selected: bool, unread: bool, muted: bool, mentions: u32, icon_text: &str, name: &str, ex: RowExtras) -> RowOut {
     // Private channels get Discord's locked icon (# / speaker with a padlock).
     let icon_text = if ex.private { super::locked_icon(icon_text) } else { icon_text };
-    let resp = channel_row(ui, t, selected, unread, muted, mentions, icon_text, name, ex.can_edit as u8 + ex.can_invite as u8);
+    let resp = channel_row(ui, t, selected, unread, muted, mentions, icon_text, name, ex.can_edit as u8 + ex.can_invite as u8, ex.can_open_chat);
     let r = resp.rect;
     let inner = Rect::from_min_max(pos2(r.left() + 8.0, r.top() + 1.0), pos2(r.right() - 8.0, r.bottom() - 1.0));
-    let (mut invite, mut edit) = (false, false);
+    let (mut invite, mut edit, mut open_chat) = (false, false, false);
     let hovered = ui.rect_contains_pointer(r);
-    if (hovered || selected) && (ex.can_invite || ex.can_edit) {
+    if hovered || selected {
         // Discord: 16 px icons, the gear 8 px in from the right, 4 px apart.
         let mut x = inner.right() - 16.0;
-        for (glyph, tip, which) in [(icon::SETTINGS, "Edit Channel", 1), (icon::INVITE, "Create Invite", 0)] {
-            if (which == 1 && !ex.can_edit) || (which == 0 && !ex.can_invite) {
+        for (glyph, tip, enabled, clicked) in [
+            (icon::SETTINGS, "Edit Channel", ex.can_edit, &mut edit),
+            (icon::INVITE, "Create Invite", ex.can_invite, &mut invite),
+            (icon::MESSAGE, "Open Chat", ex.can_open_chat && hovered, &mut open_chat),
+        ] {
+            if !enabled {
                 continue;
             }
             let b = Rect::from_center_size(pos2(x, inner.center().y), vec2(18.0, 18.0));
             x -= 20.0;
-            let br = ui.interact(b, ui.id().with(("chan_btn", r.min.y as i64, which)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let br = ui.interact(b, ui.id().with(("chan_btn", r.min.y as i64, tip)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             let c = if br.hovered() || selected { t.header_primary } else { t.interactive_normal };
             ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, icon_font(16.0), c);
-            if br.on_hover_text(tip).clicked() {
-                if which == 1 {
-                    edit = true;
-                } else {
-                    invite = true;
-                }
-            }
+            *clicked = br.on_hover_text(tip).clicked();
         }
     }
-    RowOut { resp, invite, edit }
+    RowOut { resp, invite, edit, open_chat }
 }
 
 /// `buttons`: how many hover buttons (invite, edit) the caller draws at the
 /// row's right while it is hovered or selected; they replace the mention
-/// badge, and the name is cut with "…" before either, like Discord's.
-fn channel_row(ui: &mut Ui, t: &Theme, selected: bool, unread: bool, muted: bool, mentions: u32, icon_text: &str, name: &str, buttons: u8) -> Response {
+/// badge, and the name is cut with "…" before either, like Discord's. The
+/// optional voice chat button only takes space while hovered.
+fn channel_row(ui: &mut Ui, t: &Theme, selected: bool, unread: bool, muted: bool, mentions: u32, icon_text: &str, name: &str, buttons: u8, chat_button: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), super::dense(34.0)), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let inner = Rect::from_min_max(pos2(rect.left() + 8.0, rect.top() + 1.0), pos2(rect.right() - 8.0, rect.bottom() - 1.0));
@@ -391,9 +392,10 @@ fn channel_row(ui: &mut Ui, t: &Theme, selected: bool, unread: bool, muted: bool
     } else {
         crate::style::medium(16.0)
     };
-    let show_buttons = buttons > 0 && (selected || ui.rect_contains_pointer(rect));
-    let mentions = if show_buttons { 0 } else { mentions };
-    let reserve = if show_buttons {
+    let pointer_over_row = ui.rect_contains_pointer(rect);
+    let buttons = if selected || pointer_over_row { buttons } else { 0 } + (chat_button && pointer_over_row) as u8;
+    let mentions = if buttons > 0 { 0 } else { mentions };
+    let reserve = if buttons > 0 {
         buttons as f32 * 20.0 + 9.0
     } else if mentions > 0 {
         30.0
@@ -410,6 +412,46 @@ fn channel_row(ui: &mut Ui, t: &Theme, selected: bool, unread: bool, muted: bool
     }
     mention_badge(ui, pos2(inner.right() - 16.0, inner.center().y), mentions);
     resp
+}
+
+#[cfg(test)]
+mod row_hover_tests {
+    use super::*;
+
+    #[test]
+    fn voice_chat_hit_target_does_not_click_voice_row() {
+        let ctx = egui::Context::default();
+        crate::style::install_fonts(&ctx);
+        let theme = Theme::default();
+        let frame = |events| {
+            let mut out = None;
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_max_width(240.0);
+                    out = Some(channel_row_ex(ui, &theme, false, false, false, 0, icon::VOICE, "Voice", RowExtras {
+                        can_invite: true,
+                        can_open_chat: true,
+                        ..Default::default()
+                    }));
+                });
+            });
+            out.unwrap()
+        };
+        let rect = frame(vec![]).resp.rect;
+        let click = |offset| {
+            let pos = pos2(rect.right() - offset, rect.center().y);
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            frame(vec![button(true)]);
+            frame(vec![button(false)])
+        };
+        assert!(click(120.0).resp.clicked(), "normal row click still joins voice");
+        let invite = click(24.0);
+        assert!(invite.invite && !invite.resp.clicked(), "invite stays in its own slot");
+        let chat = click(44.0);
+        assert!(chat.open_chat, "chat slot requests Open Chat");
+        assert!(!chat.resp.clicked() && !chat.invite && !chat.edit, "Open Chat must not click the voice row or other actions");
+    }
 }
 
 /// A thread under its channel: Discord's "spine" down the left with an elbow
@@ -1117,7 +1159,7 @@ impl RustCord {
             let unread = this.store.is_unread(f.id);
             let muted = this.store.muted_channels.contains(&f.id);
             let guild = c.guild_id.and_then(|g| this.store.guilds.get(&g)).map(|g| g.guild.name.clone()).unwrap_or_default();
-            if channel_row(ui, t, selected, unread, muted, this.store.mentions(f.id), glyph, &name, 0).on_hover_text(guild).clicked() {
+            if channel_row(ui, t, selected, unread, muted, this.store.mentions(f.id), glyph, &name, 0, false).on_hover_text(guild).clicked() {
                 *select = Some(f.id);
             }
         };
@@ -1314,6 +1356,7 @@ impl RustCord {
         let mut stream_hover: Option<(Id, Id, egui::Pos2)> = None;
         let mut watch_stream: Option<(Id, Id)> = None;
         let mut join_voice: Option<Id> = None;
+        let mut open_chat: Option<Id> = None;
         let mut channel_menu: Option<(Id, egui::Pos2)> = None;
         // Names for people in voice RustCord hasn't seen yet (op 8).
         let unknown = self.store.unknown_voice_members(gid);
@@ -1411,6 +1454,7 @@ impl RustCord {
                         private: ch.is_some_and(|c| self.store.is_private(c)),
                         can_invite,
                         can_edit: can_manage,
+                        can_open_chat: channel_kind::is_voice(*kind),
                     };
                     let mut out = channel_row_ex(ui, t, selected, unread, muted, mentions, glyph, name, ex);
                     if can_manage {
@@ -1430,6 +1474,8 @@ impl RustCord {
                         invite = Some(*id);
                     } else if out.edit {
                         edit = Some(*id);
+                    } else if out.open_chat {
+                        open_chat = Some(*id);
                     } else if out.resp.clicked() && channel_kind::is_voice(*kind) {
                         join_voice = Some(*id);
                     } else if out.resp.clicked() {
@@ -1528,6 +1574,9 @@ impl RustCord {
         }
         if let Some(id) = join_voice {
             self.join_voice(id);
+        }
+        if let Some(id) = open_chat {
+            self.channel_act(id, super::channel_menu::ChannelAct::OpenChat);
         }
         if let Some((id, at)) = channel_menu {
             self.open_channel_menu(id, at);

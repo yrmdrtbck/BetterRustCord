@@ -127,8 +127,8 @@ impl RustCord {
         category.or_else(|| c.and_then(|c| c.guild_id).and_then(|g| self.store.notify_level.get(&g).copied())).unwrap_or(0)
     }
 
-    /// Do what a channel menu row asked.
-    fn channel_act(&mut self, ch: Id, act: ChannelAct) {
+    /// Run a channel action from the context menu or sidebar.
+    pub(super) fn channel_act(&mut self, ch: Id, act: ChannelAct) {
         let Some(c) = self.store.channels.get(&ch) else { return };
         let (guild, parent, kind) = (c.guild_id, c.parent_id, c.kind);
         match act {
