@@ -764,12 +764,7 @@ impl State {
                     self.egui_input.events.push(egui::Event::Copy);
                     return;
                 } else if is_paste_command(self.egui_input.modifiers, active_key) {
-                    if let Some(contents) = self.clipboard.get() {
-                        let contents = contents.replace("\r\n", "\n");
-                        if !contents.is_empty() {
-                            self.egui_input.events.push(egui::Event::Paste(contents));
-                        }
-                    }
+                    push_paste_event(&mut self.egui_input.events, self.clipboard.get());
                     return;
                 }
             }
@@ -1044,6 +1039,37 @@ fn is_paste_command(modifiers: egui::Modifiers, keycode: egui::Key) -> bool {
     keycode == egui::Key::Paste
         || (modifiers.command && keycode == egui::Key::V)
         || (cfg!(target_os = "windows") && modifiers.shift && keycode == egui::Key::Insert)
+}
+
+fn push_paste_event(events: &mut Vec<egui::Event>, contents: Option<String>) {
+    let contents = contents.unwrap_or_default().replace("\r\n", "\n");
+    // RustCord: on Linux the composer uses this event to check for attachments
+    // even when the clipboard has no text. egui's TextEdit ignores empty pastes.
+    if cfg!(target_os = "linux") || !contents.is_empty() {
+        events.push(egui::Event::Paste(contents));
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn paste_without_text_reaches_attachment_consumers() {
+        for contents in [None, Some(String::new())] {
+            let mut events = Vec::new();
+            push_paste_event(&mut events, contents);
+            assert!(matches!(events.as_slice(), [egui::Event::Paste(text)] if text.is_empty()));
+        }
+    }
+
+    #[test]
+    fn text_paste_still_emits_one_normalized_event() {
+        let mut events = Vec::new();
+        push_paste_event(&mut events, Some("a\r\nb".into()));
+        assert!(matches!(events.as_slice(), [egui::Event::Paste(text)] if text == "a\nb"));
+    }
 }
 
 fn translate_mouse_button(button: winit::event::MouseButton) -> Option<egui::PointerButton> {

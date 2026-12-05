@@ -1,7 +1,7 @@
 //! Pasting into the message box like Discord: text goes into the box, and
 //! files or a picture on the clipboard (a screenshot, "Copy image") become
-//! uploads. egui itself only ever pastes text, and on Ctrl+V with no text on
-//! the clipboard it reports nothing at all, so the key is watched here too.
+//! uploads. The vendored egui-winit emits a paste event even without text on
+//! Linux. Windows also has a keyboard polling fallback here.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
