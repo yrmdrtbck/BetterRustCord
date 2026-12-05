@@ -3993,8 +3993,12 @@ impl RustCord {
                 chosen = submitted;
                 ui.add_space(8.0);
                 let row_height = 32.0;
-                let viewport_height = 6.0 * row_height + 5.0 * ui.spacing().item_spacing.y;
-                ScrollArea::vertical().max_height(viewport_height).show(ui, |ui| {
+                let visible_rows = items.len().min(6);
+                let viewport_height = visible_rows as f32 * row_height
+                    + visible_rows.saturating_sub(1) as f32 * ui.spacing().item_spacing.y;
+                // This auto-sized window starts with zero available height, so
+                // the default scroll-area minimum would only show two rows.
+                ScrollArea::vertical().max_height(viewport_height).min_scrolled_height(viewport_height).show(ui, |ui| {
                     for (i, (label, sub, avatar, _)) in items.iter().enumerate() {
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::click());
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
