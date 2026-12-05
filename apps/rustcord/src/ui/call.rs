@@ -19,9 +19,41 @@ const MAX_TILE_W: f32 = 880.0;
 /// Below this the grid scrolls instead of shrinking further.
 const MIN_TILE_W: f32 = 200.0;
 const TILE_GAP: f32 = 12.0;
+/// Bottom participant filmstrip while watching a stream.
+const STRIP_GAP: f32 = 12.0;
+const STRIP_MAX_H: f32 = 118.0;
+const STRIP_ANIM_SECS: f32 = 0.22;
+const TOGGLE_FADE_SECS: f32 = 0.14;
 /// Tile colours for people without a profile colour: deep, calm tones that
 /// keep white text readable (picked by user ID, so they stay put).
 const TILE_COLORS: [u32; 8] = [0x3d4f9f, 0x2e7470, 0x6d3f86, 0x8a5130, 0x2f6497, 0x5d6e2e, 0x96405f, 0x4b5470];
+
+/// Cubic ease-in-out on `[0, 1]`.
+fn ease_in_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+/// Layout while watching a stream for open factor `t_open` in `[0, 1]`:
+/// returns `(stage, strip_rect, strip_clip)`.
+///
+/// As `t_open` goes `1 -> 0`, `stage` expands smoothly to fill `body`, while
+/// `strip_rect` keeps its full height and slides downward out of `strip_clip`.
+fn watching_strip_layout(body: Rect, t_open: f32) -> (Rect, Rect, Rect) {
+    let t = t_open.clamp(0.0, 1.0);
+    let full_strip_h = STRIP_MAX_H.min(body.height() * 0.24);
+    let alloc_h = (full_strip_h + STRIP_GAP) * t;
+    let stage = Rect::from_min_max(body.min, pos2(body.right(), (body.bottom() - alloc_h).max(body.top() + 40.0).min(body.bottom())));
+    let strip_top = body.bottom() - full_strip_h * t;
+    let strip_rect = Rect::from_min_size(pos2(body.left(), strip_top), vec2(body.width(), full_strip_h));
+    let clip_top = if t > 0.99 { strip_top - 2.0 } else { strip_top };
+    let strip_clip = Rect::from_min_max(pos2(body.left() - 2.0, clip_top), pos2(body.right() + 2.0, body.bottom()));
+    (stage, strip_rect, strip_clip)
+}
 
 /// One person in the call, as a tile shows them.
 struct Tile {
@@ -190,8 +222,13 @@ impl RustCord {
         let main_right = full.right() - chat_w;
         let body = Rect::from_min_max(pos2(full.left() + 16.0, header.bottom() + 16.0), pos2(main_right - 16.0, full.bottom() - bar_h.max(16.0)));
         if in_call {
-            let tiles_area = if watching.is_some() { self.watching_stage(ui, &t, body) } else { body };
-            invite |= self.call_tiles(ui, &t, tiles_area, channel, gid, can_invite && watching.is_none());
+            if watching.is_some() {
+                invite |= self.call_watching_body(ui, &t, body, full.bottom(), channel, gid);
+            } else {
+                let ctx = ui.ctx().clone();
+                let (tiles, hidden) = self.prepare_call_tiles(&ctx, channel, gid);
+                invite |= self.paint_call_tiles(ui, &t, body, tiles, hidden, channel, gid, can_invite);
+            }
             self.call_controls(ui, &t, Rect::from_min_max(pos2(full.left(), full.bottom() - bar_h), pos2(main_right, full.bottom())), can_invite);
         } else {
             self.call_lobby(ui, &t, body, channel, &name);
@@ -326,12 +363,113 @@ impl RustCord {
             .collect()
     }
 
-    /// The participant grid. Returns true if "Invite to Voice" was clicked.
-    fn call_tiles(&mut self, ui: &mut Ui, t: &Theme, area: Rect, channel: Id, gid: Option<Id>, can_invite: bool) -> bool {
-        let mut tiles = self.call_tile_data(channel, gid);
+    /// Watched stream stage above the collapsible participant filmstrip, with
+    /// Discord's hover-triggered chevron toggle button and smooth slide animation.
+    fn call_watching_body(&mut self, ui: &mut Ui, t: &Theme, body: Rect, full_bottom: f32, channel: Id, gid: Option<Id>) -> bool {
         let ctx = ui.ctx().clone();
+        self.refresh_frames(&ctx);
+        if self.golive_ui.stream_grid {
+            let (tiles, hidden) = self.prepare_call_tiles(&ctx, channel, gid);
+            return self.paint_call_tiles(ui, t, body, tiles, hidden, channel, gid, false);
+        }
+        let (tiles, hidden) = self.prepare_call_tiles(&ctx, channel, gid);
+        let has_tiles = !tiles.is_empty();
+        // Only show the collapsible strip when there are participants in it.
+        // If `show_non_video` hid everyone (`hidden > 0`), keep the strip open
+        // without a collapse button so "Show Everyone" stays reachable.
+        if !has_tiles && hidden == 0 {
+            self.watching_stage(ui, t, body);
+            return false;
+        }
+        let reduced = super::REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed);
+        let (raw_t, t_open) = if has_tiles {
+            let target_open = !self.golive_ui.strip_hidden;
+            let raw = if reduced {
+                f32::from(u8::from(target_open))
+            } else {
+                ui.ctx().animate_bool_with_time(egui::Id::new("call_strip_open"), target_open, STRIP_ANIM_SECS)
+            };
+            (raw, ease_in_out(raw))
+        } else {
+            (1.0, 1.0)
+        };
+        let (stage, strip_rect, strip_clip) = watching_strip_layout(body, t_open);
+        self.watching_stage(ui, t, stage);
+
+        let mut invite = false;
+        if t_open > 0.001 {
+            let clip = strip_clip.intersect(ui.clip_rect());
+            if clip.is_positive() {
+                let mut strip_ui = ui.new_child(egui::UiBuilder::new().max_rect(strip_rect));
+                strip_ui.set_clip_rect(clip);
+                invite |= self.paint_call_tiles(&mut strip_ui, t, strip_rect, tiles, hidden, channel, gid, false);
+            }
+        }
+
+        if has_tiles {
+            let fullscreen = self.focused_watch().is_some_and(|w| w.fullscreen);
+            let hover_zone = Rect::from_min_max(
+                pos2(body.left(), (stage.bottom() - 84.0).max(body.top())),
+                pos2(body.right(), (body.bottom() + 36.0).min(full_bottom)),
+            );
+            let animating = raw_t > 0.001 && raw_t < 0.999;
+            let want_toggle = !fullscreen && (ui.rect_contains_pointer(hover_zone) || animating);
+            let vis = if reduced {
+                f32::from(u8::from(want_toggle))
+            } else {
+                ui.ctx().animate_bool_with_time(egui::Id::new("call_strip_toggle_vis"), want_toggle, TOGGLE_FADE_SECS)
+            };
+            if vis > 0.01 {
+                let (btn_w, btn_h) = (44.0, 26.0);
+                let cy = (stage.bottom() - 20.0).max(stage.top() + btn_h / 2.0 + 4.0);
+                let btn = Rect::from_center_size(pos2(stage.center().x, cy), vec2(btn_w, btn_h));
+                let resp = ui.interact(btn, egui::Id::new("call_strip_toggle"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                let hovered = resp.hovered();
+                let active = resp.is_pointer_button_down_on();
+                let fill = if active {
+                    rgba(56, 58, 64, (240.0 * vis).round() as u8)
+                } else if hovered {
+                    rgba(43, 45, 49, (230.0 * vis).round() as u8)
+                } else {
+                    rgba(24, 25, 28, (195.0 * vis).round() as u8)
+                };
+                let rim = rgba(255, 255, 255, ((if hovered { 64.0 } else { 36.0 }) * vis).round() as u8);
+                let fg = if hovered {
+                    rgba(255, 255, 255, (255.0 * vis).round() as u8)
+                } else {
+                    rgba(235, 237, 240, (220.0 * vis).round() as u8)
+                };
+                let p = ui.painter();
+                p.rect_filled(btn, btn_h / 2.0, fill);
+                p.rect_stroke(btn, btn_h / 2.0, Stroke::new(1.0_f32, rim));
+                // Crisp vector chevron smoothly flipping between v (open) and ^ (collapsed).
+                let c = btn.center();
+                let (hw, hh) = (5.5, 3.0);
+                let dy = hh * (2.0 * t_open - 1.0);
+                let p_left = pos2(c.x - hw, c.y - dy);
+                let p_tip = pos2(c.x, c.y + dy);
+                let p_right = pos2(c.x + hw, c.y - dy);
+                p.add(egui::Shape::line(vec![p_left, p_tip, p_right], Stroke::new(2.0_f32, fg)));
+                p.circle_filled(p_left, 0.9, fg);
+                p.circle_filled(p_tip, 0.9, fg);
+                p.circle_filled(p_right, 0.9, fg);
+                let tip = if self.golive_ui.strip_hidden { "Show Members" } else { "Hide Members" };
+                if resp.on_hover_text(tip).clicked() {
+                    self.golive_ui.strip_hidden = !self.golive_ui.strip_hidden;
+                    self.golive_ui.strip_toggled_at = Some(std::time::Instant::now());
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        invite
+    }
+
+    /// Build the visible tile list for `channel` plus the count hidden by
+    /// "Show Non-Video Participants".
+    fn prepare_call_tiles(&mut self, ctx: &egui::Context, channel: Id, gid: Option<Id>) -> (Vec<Tile>, usize) {
+        let mut tiles = self.call_tile_data(channel, gid);
         // Your tile shows your stream, else your camera.
-        let own = self.own_stream_texture(&ctx).or_else(|| self.camera_texture(&ctx));
+        let own = self.own_stream_texture(ctx).or_else(|| self.camera_texture(ctx));
         // The streams you watch play in their tiles, but for the one on the stage.
         let on_stage = (!self.golive_ui.stream_grid).then(|| self.focused_watch().map(|w| w.streamer)).flatten();
         let watched: Vec<(Id, Option<egui::TextureHandle>)> =
@@ -342,7 +480,7 @@ impl RustCord {
                 tile.preview = own.clone();
             } else if in_this_call {
                 // Their camera.
-                tile.preview = self.camera.remote_texture(&ctx, tile.id.0);
+                tile.preview = self.camera.remote_texture(ctx, tile.id.0);
             }
             if let Some((_, frame)) = watched.iter().find(|(s, _)| *s == tile.id) {
                 tile.streaming = false;
@@ -359,6 +497,12 @@ impl RustCord {
         if hidden > 0 {
             tiles.retain(|t| t.streaming || t.preview.is_some());
         }
+        (tiles, hidden)
+    }
+
+    /// The participant grid. Returns true if "Invite to Voice" was clicked.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_call_tiles(&mut self, ui: &mut Ui, t: &Theme, area: Rect, tiles: Vec<Tile>, hidden: usize, channel: Id, gid: Option<Id>, can_invite: bool) -> bool {
         if tiles.is_empty() {
             let c = area.center();
             ui.painter().text(c - vec2(0.0, 22.0), Align2::CENTER_CENTER, "No one is sharing video", FontId::new(18.0, egui::FontFamily::Name(crate::style::BOLD.into())), t.header_primary);
@@ -430,7 +574,7 @@ impl RustCord {
             self.toggle_voice_menu(super::voice_menu::VoiceMenuKind::User(uid), Rect::from_min_size(at, vec2(1.0, 1.0)));
         }
         if let Some((i, at)) = clicked {
-            if watched.iter().any(|(s, _)| *s == tiles[i].id) {
+            if self.watching.iter().any(|w| w.channel == channel && w.streamer == tiles[i].id) {
                 // A stream you watch: onto the stage.
                 self.focus_stream(Some(tiles[i].id));
             } else if tiles[i].streaming && !tiles[i].me {
@@ -731,7 +875,7 @@ fn paint_tile(ui: &mut Ui, t: &Theme, rect: Rect, tile: &Tile) -> egui::Response
 fn paint_tile_body(ui: &mut Ui, t: &Theme, rect: Rect, tile: &Tile) -> egui::Response {
     let resp = ui.interact(rect, egui::Id::new(("call_tile", tile.id.0)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     let r = 14.0;
-    let p = ui.painter_at(rect.expand(2.0));
+    let p = ui.painter_at(rect.expand(2.0).intersect(ui.clip_rect()));
     gradient_rrect(&p, rect, r, tile.color.lerp_to_gamma(Color32::BLACK, 0.32), tile.color.lerp_to_gamma(Color32::BLACK, 0.62));
     if let Some(url) = &tile.stream_preview {
         paint_cover(ui, rect, url, Rounding::same(r));
@@ -813,7 +957,7 @@ fn paint_tile_body(ui: &mut Ui, t: &Theme, rect: Rect, tile: &Tile) -> egui::Res
         p.text(pos2(x + 7.0, pill.center().y), Align2::CENTER_CENTER, glyph, icon_font(13.0), c);
         x += 20.0;
     }
-    let clip = ui.painter_at(pill.shrink2(vec2(6.0, 0.0)));
+    let clip = ui.painter_at(pill.shrink2(vec2(6.0, 0.0)).intersect(ui.clip_rect()));
     paint_text_emoji(ui, &clip, pos2(x, pill.center().y), &tile.name, font, Color32::WHITE);
     resp.on_hover_text(&tile.name)
 }
@@ -843,6 +987,37 @@ mod tests {
         assert_eq!(gap, 32.0);
         let (size_tight, gap_tight) = dm_avatar_layout(300.0, 200.0, 8);
         assert!(8.0 * size_tight + 7.0 * gap_tight <= 276.0 + 0.01);
+    }
+
+    #[test]
+    fn strip_slide_expands_stage_and_slides_tiles_down() {
+        assert_eq!(ease_in_out(0.0), 0.0);
+        assert_eq!(ease_in_out(0.5), 0.5);
+        assert_eq!(ease_in_out(1.0), 1.0);
+        assert!(ease_in_out(0.25) < 0.25 && ease_in_out(0.75) > 0.75);
+
+        let body = Rect::from_min_size(pos2(16.0, 64.0), vec2(1200.0, 700.0));
+        let (stage_open, strip_open, clip_open) = watching_strip_layout(body, 1.0);
+        let (stage_mid, strip_mid, clip_mid) = watching_strip_layout(body, 0.5);
+        let (stage_shut, strip_shut, clip_shut) = watching_strip_layout(body, 0.0);
+
+        // Fully open matches original fixed layout (118 px strip + 12 px gap).
+        assert!((stage_open.bottom() - (body.bottom() - 130.0)).abs() < 0.01);
+        assert!((strip_open.height() - 118.0).abs() < 0.01);
+        assert!((strip_open.top() - (body.bottom() - 118.0)).abs() < 0.01);
+        assert!((clip_open.bottom() - body.bottom()).abs() < 0.01);
+
+        // Mid-slide keeps full tile height while translating downward and clipping at body.bottom().
+        assert!((strip_mid.height() - 118.0).abs() < 0.01);
+        assert!((strip_mid.top() - (strip_open.top() + 59.0)).abs() < 0.01);
+        assert!((clip_mid.height() - 59.0).abs() < 0.01);
+        assert!((clip_mid.bottom() - body.bottom()).abs() < 0.01);
+        assert!(stage_mid.height() > stage_open.height() && stage_mid.height() < stage_shut.height());
+
+        // Fully collapsed gives 100% of body height to the stream.
+        assert!((stage_shut.bottom() - body.bottom()).abs() < 0.01);
+        assert!((strip_shut.top() - body.bottom()).abs() < 0.01);
+        assert!(clip_shut.height() <= 0.01);
     }
 }
 
@@ -914,10 +1089,11 @@ impl RustCord {
                 self.paint_watching_header(ui, &hp, &t, channel, None, streamer, &viewers, hdr.left() + 12.0, hdr.right() - 12.0, hdr.center().y, false);
                 hp.hline(hdr.x_range(), hdr.bottom() - 0.5, Stroke::new(1.0_f32, t.border_subtle));
                 let stage_body = stage.with_min_y(hdr.bottom()).shrink2(vec2(12.0, 4.0));
-                let tiles_area = self.watching_stage(ui, &t, stage_body);
-                self.call_tiles(ui, &t, tiles_area, channel, None, false);
+                self.call_watching_body(ui, &t, stage_body, area.bottom(), channel, None);
             } else {
-                self.call_tiles(ui, &t, stage.shrink2(vec2(12.0, 8.0)), channel, None, false);
+                let ctx = ui.ctx().clone();
+                let (tiles, hidden) = self.prepare_call_tiles(&ctx, channel, None);
+                self.paint_call_tiles(ui, &t, stage.shrink2(vec2(12.0, 8.0)), tiles, hidden, channel, None, false);
             }
         } else {
             // Voice-only call: centred circular avatars, speaking rings and status text.

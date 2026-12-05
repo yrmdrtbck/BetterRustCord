@@ -121,6 +121,11 @@ pub struct GoLiveUi {
     /// Discord's grid view: no stage, every tile the same size, the streams
     /// you watch playing in theirs.
     pub stream_grid: bool,
+    /// Bottom participant strip hidden while watching a stream.
+    pub strip_hidden: bool,
+    /// Last time the participant strip toggle was clicked (prevents rapid
+    /// clicks near the moving button from triggering stream double-click fullscreen).
+    pub strip_toggled_at: Option<Instant>,
 }
 
 /// What happened to one stream on the stage this frame.
@@ -363,6 +368,9 @@ impl RustCord {
         self.stop_go_live();
         self.stop_watching();
         self.share_picker = None;
+        self.golive_ui.strip_hidden = false;
+        self.golive_ui.strip_toggled_at = None;
+        self.ctx.animate_bool_with_time(egui::Id::new("call_strip_open"), true, 0.0);
     }
 
     // ---- gateway ------------------------------------------------------------------
@@ -594,7 +602,7 @@ impl RustCord {
     }
 
     /// Fresh pixels for the textures that are on screen.
-    fn refresh_frames(&mut self, ctx: &egui::Context) {
+    pub(crate) fn refresh_frames(&mut self, ctx: &egui::Context) {
         for w in self.watching.iter_mut() {
             if let Some(f) = w.handle.as_ref().and_then(|h| h.latest_frame()).filter(|f| f.seq != w.seq) {
                 w.seq = f.seq;
@@ -642,20 +650,13 @@ impl RustCord {
         }
     }
 
-    /// The stream on the stage, above a strip of the call's tiles, where the
-    /// other streams you watch play in their tiles (see `call_tiles`). In the
-    /// grid view there is no stage. Hovering the stream shows Discord's
-    /// "Stream Info" (codec, resolution, FPS); double-click for full screen.
-    /// Returns the rect left for the tiles.
-    pub fn watching_stage(&mut self, ui: &mut Ui, t: &Theme, area: Rect) -> Rect {
+    /// The focused stream on the stage, drawn into `stage`.
+    /// Hovering the stream shows Discord's "Stream Info" (codec, resolution, FPS);
+    /// double-click for full screen.
+    pub fn watching_stage(&mut self, ui: &mut Ui, t: &Theme, stage: Rect) {
         let ctx = ui.ctx().clone();
         self.refresh_frames(&ctx);
-        if self.golive_ui.stream_grid {
-            return area;
-        }
-        let Some(focused) = self.focused_watch().map(|w| w.streamer) else { return area };
-        let strip = 118.0_f32.min(area.height() * 0.24);
-        let stage = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - strip - 12.0));
+        let Some(focused) = self.focused_watch().map(|w| w.streamer) else { return };
         let cell = self.paint_stream(ui, t, stage, focused, self.watching.len() > 1);
         if cell.double_clicked {
             self.toggle_watch_fullscreen(focused);
@@ -666,7 +667,6 @@ impl RustCord {
         if let Some(at) = cell.menu_at {
             self.toggle_voice_menu(crate::ui::voice_menu::VoiceMenuKind::Stream(focused), Rect::from_min_size(at, vec2(1.0, 1.0)));
         }
-        Rect::from_min_max(pos2(area.left(), area.bottom() - strip), area.max)
     }
 
     /// One watched stream in `rect`: its picture (or how far it got), Stream Info
@@ -680,7 +680,7 @@ impl RustCord {
         let stats = w.handle.as_ref().map(|h| h.stats()).unwrap_or_default();
         let resp = ui.interact(rect, egui::Id::new(("watch_video", streamer.0)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let hovered = ui.rect_contains_pointer(rect);
-        let p = ui.painter_at(rect.expand(3.0));
+        let p = ui.painter_at(rect.expand(3.0).intersect(ui.clip_rect()));
         p.rect_filled(rect, 12.0, Color32::BLACK);
         let video = fit(rect, size.0 as f32, size.1 as f32);
         let small = rect.width() < 320.0;
@@ -742,7 +742,8 @@ impl RustCord {
             }
         }
         // Double-click the picture: full screen, like Discord. Right-click: the stream's menu.
-        out.double_clicked = resp.double_clicked();
+        let recently_toggled_strip = self.golive_ui.strip_toggled_at.is_some_and(|at| at.elapsed() < Duration::from_millis(400));
+        out.double_clicked = resp.double_clicked() && !recently_toggled_strip;
         if resp.secondary_clicked() {
             out.menu_at = Some(resp.interact_pointer_pos().unwrap_or(rect.center()));
         }
