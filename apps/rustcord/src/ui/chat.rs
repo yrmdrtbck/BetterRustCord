@@ -2082,7 +2082,7 @@ impl RustCord {
             }
         }
         tools.push(Tool::More);
-        if mine && !m.meta.deleted && ui.input(|i| i.modifiers.shift) {
+        if show_shift_delete(&self.store, m, mine, ui.input(|i| i.modifiers.shift)) {
             tools.push(Tool::Delete);
         }
 
@@ -4397,12 +4397,6 @@ impl RustCord {
         let live = !m.meta.deleted && !m.meta.pending && !m.meta.failed;
         let can_pin = self.can_pin(cm.channel);
         let can_react = self.can_add_reactions(cm.channel);
-        // Moderators (Manage Messages in the channel) delete anyone's messages.
-        const MANAGE_MESSAGES: u64 = 1 << 13;
-        let moderates = self.store.channels.get(&cm.channel).and_then(|c| Some((c.guild_id?, self.store.channel_perms(c)))).is_some_and(|(g, p)| match p {
-            Some(p) => p & MANAGE_MESSAGES != 0,
-            None => self.store.has_perm(g, MANAGE_MESSAGES),
-        });
         let plugin_actions = self.rencord.message_actions(&m);
         let quick: Vec<String> = self.quick_reactions(4);
 
@@ -4498,7 +4492,7 @@ impl RustCord {
                                 choice = Some(Choice::Speak);
                             }
                         }
-                        if (mine || m.meta.failed || (moderates && live)) && !m.meta.deleted {
+                        if !m.meta.deleted && (mine || m.meta.failed || can_moderate_message(&self.store, &m)) {
                             menu_separator(ui, &t);
                             if menu_row(ui, &t, icon::DELETE, "Delete Message", true, false).clicked() {
                                 choice = Some(Choice::Delete);
@@ -4584,6 +4578,28 @@ impl RustCord {
             self.context_menu = None;
         }
     }
+}
+
+fn show_shift_delete(store: &Store, m: &Message, mine: bool, shift: bool) -> bool {
+    shift && !m.meta.deleted && (mine || can_moderate_message(store, m))
+}
+
+fn can_moderate_message(store: &Store, m: &Message) -> bool {
+    const MANAGE_MESSAGES: u64 = 1 << 13;
+    if m.meta.deleted || m.meta.pending || m.meta.failed {
+        return false;
+    }
+    let Some(channel) = store.channels.get(&m.channel_id) else { return false };
+    let Some(perms) = store.channel_perms(channel) else { return false };
+    // Unknown parent overwrites must not grant moderation in a thread.
+    // Owners and administrators bypass overwrites.
+    if perms != u64::MAX
+        && channel_kind::is_thread(channel.kind)
+        && !channel.parent_id.is_some_and(|id| store.channels.contains_key(&id))
+    {
+        return false;
+    }
+    perms & MANAGE_MESSAGES != 0
 }
 
 /// Move the cursor down to the next whole point below `origin` (the list's top).
@@ -4767,6 +4783,54 @@ impl RustCord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shift_delete_for_other_authors_requires_effective_channel_permission() {
+        use serde_json::json;
+
+        let mut store = crate::store::Store::default();
+        store.me = Some(discord::model::User { id: Id(1), ..Default::default() });
+        let gid = store.upsert_guild(&json!({
+            "id": "500", "name": "Server",
+            "roles": [{ "id": "500", "name": "@everyone", "permissions": "9216" }],
+            "channels": [
+                { "id": "10", "type": 0, "name": "allowed" },
+                { "id": "11", "type": 0, "name": "denied",
+                  "permission_overwrites": [{ "id": "1", "type": 1, "deny": "8192" }] },
+            ],
+        })).unwrap();
+        store.add_private_channel(&json!({ "id": "100", "type": 1, "recipients": [{ "id": "2", "username": "pat" }] }));
+        let mut m = Message { channel_id: Id(10), author: discord::model::User { id: Id(2), ..Default::default() }, ..Default::default() };
+        assert!(!show_shift_delete(&store, &m, false, true), "unknown membership permissions");
+        store.my_roles.insert(gid, vec![]);
+        assert!(show_shift_delete(&store, &m, false, true), "Manage Messages is effective");
+        assert!(!show_shift_delete(&store, &m, false, false), "Shift is required");
+        m.meta.pending = true;
+        assert!(!show_shift_delete(&store, &m, false, true));
+        m.meta.pending = false;
+        m.meta.failed = true;
+        assert!(!show_shift_delete(&store, &m, false, true));
+        m.meta.failed = false;
+        m.meta.deleted = true;
+        assert!(!show_shift_delete(&store, &m, false, true));
+        m.meta.deleted = false;
+        m.channel_id = Id(11);
+        assert!(!show_shift_delete(&store, &m, false, true), "member overwrite denies");
+        store.upsert_channel(&json!({ "id": "20", "type": 11, "guild_id": "500", "parent_id": "11" }));
+        m.channel_id = Id(20);
+        assert!(!show_shift_delete(&store, &m, false, true), "thread inherits the denial");
+        store.channels.remove(&Id(11));
+        assert!(!show_shift_delete(&store, &m, false, true), "thread parent missing");
+        m.channel_id = Id(999);
+        assert!(!show_shift_delete(&store, &m, false, true), "missing channel");
+        m.channel_id = Id(100);
+        assert!(!show_shift_delete(&store, &m, false, true), "someone else's DM");
+        assert!(show_shift_delete(&store, &m, true, true), "own DM");
+        m.meta.pending = true;
+        assert!(show_shift_delete(&store, &m, true, true), "own pending DM");
+        m.meta.deleted = true;
+        assert!(!show_shift_delete(&store, &m, true, true), "own deleted DM");
+    }
 
     #[test]
     fn a_jump_from_the_bottom_keeps_the_target_in_view() {
