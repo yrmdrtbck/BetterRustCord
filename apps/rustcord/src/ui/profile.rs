@@ -2663,7 +2663,9 @@ impl RustCord {
                 super::paint_icon(ui.painter(), Rect::from_center_size(r.left_center() + vec2(16.0, 0.0), vec2(16.0, 16.0)), g, color);
             }
             if let Some(s) = dot {
-                paint_status_dot(ui, r.left_center() + vec2(16.0, 0.0), 5.0, s, Color32::TRANSPARENT);
+                let base = super::composite_status_background(bg, overlay(0.12)); // Group frame.
+                let ring = if resp.hovered() { super::composite_status_background(base, overlay(0.16)) } else { base };
+                super::paint_status_icon(ui, r.left_center() + vec2(16.0, 0.0), 5.0, s, ring);
             }
             ui.painter().text(r.left_center() + vec2(32.0, 0.0), Align2::LEFT_CENTER, label, label14.clone(), color);
             if chevron {
@@ -2869,7 +2871,8 @@ impl RustCord {
                                         ui.painter().rect_filled(r, 6.0, overlay(0.16));
                                     }
                                     let top = if hint.is_empty() { r.center().y } else { r.top() + 17.0 };
-                                    paint_status_dot(ui, pos2(r.left() + 18.0, top), 5.0, if s == "invisible" { "offline" } else { s }, Color32::TRANSPARENT);
+                                    let ring = if resp.hovered() { super::composite_status_background(t.bg_floating, overlay(0.16)) } else { t.bg_floating };
+                                    super::paint_status_icon(ui, pos2(r.left() + 18.0, top), 5.0, s, ring);
                                     ui.painter().text(pos2(r.left() + 36.0, top), Align2::LEFT_CENTER, label, bold14.clone(), t.header_primary);
                                     if !hint.is_empty() {
                                         ui.painter().text(pos2(r.left() + 36.0, top + 18.0), Align2::LEFT_CENTER, hint, FontId::proportional(12.0), t.text_muted);
@@ -3310,7 +3313,17 @@ impl RustCord {
                             }
                             let av = Rect::from_min_size(pos2(row.left() + 4.0, row.top() + 4.0), vec2(40.0, 40.0));
                             paint_avatar(ui, av, Some(f.avatar_or_default(80)), f.display_name());
-                            paint_status_dot(ui, av.right_bottom() - vec2(5.0, 5.0), 5.0, self.store.dot_status(f.id), if themed { theme::modal_background(self.theme_colors(user.id, guild).map_or(0, |c| c.0), self.theme_colors(user.id, guild).map_or(0, |c| c.1), !ct.light) } else { t.bg_primary });
+                            let dot = av.right_bottom() - vec2(5.0, 5.0);
+                            let base = if let Some((primary, secondary)) = self.theme_colors(user.id, guild) {
+                                let dark = !ct.light;
+                                let base = theme::modal_background(primary, secondary, dark);
+                                let start = modal.top() + corner;
+                                let end = (modal.top() + 300.0).min(modal.bottom() - corner);
+                                let y = ((dot.y - start) / (end - start).max(1.0)).clamp(0.0, 1.0);
+                                theme::modal_shade(base, dark, 0.8).lerp_to_gamma(theme::modal_shade(base, dark, 0.2), y)
+                            } else { t.bg_primary };
+                            let ring = if resp.hovered() { super::composite_status_background(base, overlay(0.12)) } else { base };
+                            paint_status_dot(ui, dot, 5.0, self.store.dot_status(f.id), ring);
                             let p = ui.painter_at(row);
                             let status = self.custom_status_of(f.id).filter(|(emoji, text)| emoji.is_some() || !text.is_empty());
                             let x = av.right() + 10.0;

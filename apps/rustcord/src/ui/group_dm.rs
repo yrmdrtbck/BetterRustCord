@@ -107,7 +107,10 @@ impl RustCord {
                     egui::Image::new(deco).paint_at(ui, av.expand(av.width() * 0.1));
                 }
                 if !dim {
-                    paint_status_dot(ui, av.right_bottom() - vec2(3.0, 3.0), 5.0, &status, if resp.hovered() { t.bg_hover } else { t.bg_primary });
+                    let dot = av.right_bottom() - vec2(3.0, 3.0);
+                    let base = super::theme_surface_color(ui.ctx(), dot, super::surface::CHAT, &t, t.bg_primary);
+                    let ring = if resp.hovered() { super::composite_status_background(base, t.bg_hover) } else { base };
+                    paint_status_dot(ui, dot, 5.0, &status, ring);
                 }
                 let painter = ui.painter_at(inner.with_max_x(inner.right() - 4.0));
                 let font = super::name_font(user, medium(16.0));
@@ -295,13 +298,13 @@ impl RustCord {
                     let on = dialog.picked.contains(&user.id);
                     let can = on || dialog.picked.len() < room;
                     let resp = ui.interact(r, egui::Id::new(("group_invite_row", user.id.0)), if can { Sense::click() } else { Sense::hover() });
-                    if resp.hovered() && can {
-                        ui.painter().rect_filled(r, 8.0, rgba(79, 80, 90, 77));
-                    }
+                    let bg = if resp.hovered() && can { rgba(79, 80, 90, 77) } else { Color32::TRANSPARENT };
+                    ui.painter().rect_filled(r, 8.0, bg);
                     let av = Rect::from_min_size(pos2(r.left() + 8.0, r.center().y - 16.0), vec2(32.0, 32.0));
                     let name = self.store.friend_nickname(user.id).map(String::from).unwrap_or_else(|| user.display_name().to_string());
                     paint_avatar(ui, av, Some(super::avatar_uri(user, 64, false)), &name);
-                    paint_status_dot(ui, av.right_bottom() - vec2(3.0, 3.0), 5.0, self.store.dot_status(user.id), if resp.hovered() && can { t.bg_hover } else { t.surface_high });
+                    let ring = super::composite_status_background(t.surface_high, bg);
+                    paint_status_dot(ui, av.right_bottom() - vec2(3.0, 3.0), 5.0, self.store.dot_status(user.id), ring);
                     let painter = ui.painter_at(r.with_max_x(r.right() - 40.0));
                     painter.text(pos2(av.right() + 8.0, r.top() + 16.0), Align2::LEFT_CENTER, &name, medium(16.0), t.header_primary);
                     painter.text(pos2(av.right() + 8.0, r.top() + 34.0), Align2::LEFT_CENTER, &user.username, FontId::proportional(12.0), rgba(129, 130, 138, 255));

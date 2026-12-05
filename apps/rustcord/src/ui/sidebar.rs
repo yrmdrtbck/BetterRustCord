@@ -1722,7 +1722,9 @@ impl RustCord {
                 egui::Image::new(deco).paint_at(ui, av.expand(av.width() * 0.1));
             }
             if let Some(u) = recipient {
-                paint_status_dot(ui, av.right_bottom() - vec2(4.0, 4.0), 5.0, self.store.dot_status(u.id), if selected { t.bg_selected } else { t.bg_secondary });
+                let dot = av.right_bottom() - vec2(4.0, 4.0);
+                let base = super::theme_surface_color(ui.ctx(), dot, super::surface::FRAME, t, t.bg_secondary);
+                paint_status_dot(ui, dot, 5.0, self.store.dot_status(u.id), super::composite_status_background(base, bg));
             }
             // Discord: 16 px medium at 52 px (12 past the avatar), white when
             // hovered, selected or unread.

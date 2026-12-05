@@ -445,8 +445,10 @@ impl RustCord {
             egui::Image::new(deco).paint_at(ui, av.expand(3.2));
         }
         if row.kind == 1 {
-            let ring = if hovered { over(t.bg_primary, t.bg_hover) } else { t.bg_primary };
-            paint_status_dot(ui, av.right_bottom() - vec2(4.0, 4.0), 5.0, self.store.dot_status(row.id), ring);
+            let dot = av.right_bottom() - vec2(4.0, 4.0);
+            let base = super::theme_surface_color(ui.ctx(), dot, super::surface::CHAT, t, t.bg_primary);
+            let ring = if hovered { super::composite_status_background(base, t.bg_hover) } else { base };
+            paint_status_dot(ui, dot, 5.0, self.store.dot_status(row.id), ring);
         }
 
         let buttons = match row.kind {

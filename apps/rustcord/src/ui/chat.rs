@@ -773,7 +773,9 @@ impl RustCord {
                             let other = channel.recipients.first().filter(|_| is_dm);
                             paint_avatar(ui, r, other.map(|u| u.avatar_or_default(48)), &name);
                             if let Some(u) = other {
-                                super::paint_status_dot(ui, r.right_bottom() - vec2(3.0, 3.0), 3.0, self.store.dot_status(u.id), t.bg_primary);
+                                let dot = r.right_bottom() - vec2(3.0, 3.0);
+                                let bg = super::theme_surface_color(ui.ctx(), dot, super::surface::CHAT, &t, t.bg_primary);
+                                super::paint_status_dot(ui, dot, 3.0, self.store.dot_status(u.id), bg);
                             }
                         }
                         // A thread: its channel first ("resources ›"), which takes you back.

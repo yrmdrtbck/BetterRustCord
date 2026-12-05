@@ -1545,16 +1545,11 @@ pub fn nameplate_shapes(ui: &Ui, rect: Rect, rounding: impl Into<egui::Rounding>
     out
 }
 
-/// The colour a status-dot ring should be over the user panel: the panel's
-/// own surface where the dot sits (Discord cuts the ring out of the avatar).
+/// Sample the gradient-backed surface under a badge, or use its flat fill.
 pub fn theme_surface_color(ctx: &egui::Context, at: egui::Pos2, surface: Surface, t: &crate::style::Theme, plain: Color32) -> Color32 {
     let Some(g) = t.gradient.as_ref().filter(|g| !g.stops.is_empty()) else { return plain };
     let c = g.color_at(at, ctx.screen_rect());
-    // The overlay is premultiplied: lay it over the gradient's colour.
-    let o = overlay_color(t, surface);
-    let a = o.a() as f32 / 255.0;
-    let mix = |g: u8, o: u8| (g as f32 * (1.0 - a) + o as f32).round().clamp(0.0, 255.0) as u8;
-    Color32::from_rgb(mix(c.r(), o.r()), mix(c.g(), o.g()), mix(c.b(), o.b()))
+    composite_status_background(c, overlay_color(t, surface))
 }
 
 impl RustCord {
@@ -2159,21 +2154,42 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, glyph: &str, color: Color
     painter.text(rect.center(), egui::Align2::CENTER_CENTER, glyph, crate::style::icon_font(rect.height()), color);
 }
 
-/// Discord's status dot: filled (online), crescent (idle), bar (dnd), hollow
-/// (offline), or a little phone ("mobile": online only on their phone).
-pub fn paint_status_dot(ui: &Ui, center: egui::Pos2, r: f32, status: &str, ring: Color32) {
+/// Flatten a premultiplied row overlay onto its opaque surface. Painting the
+/// overlay alone over a badge would leave the status ink visible in its hole.
+fn composite_status_background(base: Color32, overlay: Color32) -> Color32 {
+    let remaining = 255 - u16::from(overlay.a());
+    let mix = |base: u8, overlay: u8| (u16::from(overlay) + (u16::from(base) * remaining + 127) / 255).min(255) as u8;
+    Color32::from_rgb(mix(base.r(), overlay.r()), mix(base.g(), overlay.g()), mix(base.b(), overlay.b()))
+}
+
+/// Paint an avatar status badge over its opaque, already-composited backdrop.
+pub fn paint_status_dot(ui: &Ui, center: egui::Pos2, r: f32, status: &str, background: Color32) {
+    paint_status_glyph(ui, center, r, status, background, true);
+}
+
+/// A standalone status icon has the same cutouts, but needs no avatar border.
+fn paint_status_icon(ui: &Ui, center: egui::Pos2, r: f32, status: &str, background: Color32) {
+    paint_status_glyph(ui, center, r, status, background, false);
+}
+
+fn paint_status_glyph(ui: &Ui, center: egui::Pos2, r: f32, status: &str, ring: Color32, avatar_border: bool) {
+    debug_assert!(ring.is_opaque());
     let p = ui.painter();
     let c = status_color(status);
     if status == "mobile" {
         // Taller than the dot, bottom-aligned with where the dot would be.
         let body = Rect::from_min_max(pos2(center.x - r * 0.72, center.y - r * 1.55), pos2(center.x + r * 0.72, center.y + r));
-        p.rect_filled(body.expand(2.5), r * 0.6, ring);
+        if avatar_border {
+            p.rect_filled(body.expand(2.5), r * 0.6, ring);
+        }
         p.rect_filled(body, r * 0.35, c);
         let screen = Rect::from_min_max(body.min + vec2(r * 0.28, r * 0.3), pos2(body.right() - r * 0.28, body.bottom() - r * 0.62));
         p.rect_filled(screen, r * 0.08, ring);
         return;
     }
-    p.circle_filled(center, r + 2.5, ring);
+    if avatar_border {
+        p.circle_filled(center, r + 2.5, ring);
+    }
     p.circle_filled(center, r, c);
     match status {
         "idle" => {
@@ -2188,6 +2204,9 @@ pub fn paint_status_dot(ui: &Ui, center: egui::Pos2, r: f32, status: &str, ring:
         }
     }
 }
+
+#[cfg(test)]
+mod status_badge_tests;
 
 /// Server-icon text for guilds without an icon: "Rust Lounge" → "RL".
 pub fn acronym(name: &str) -> String {
