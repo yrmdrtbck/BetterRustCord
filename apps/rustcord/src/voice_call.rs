@@ -28,6 +28,16 @@ pub const HANG_UP: &str = "\u{E778}";
 pub const WAVEFORM: &str = "\u{F61F}";
 pub const LOCK: &str = "\u{E72E}";
 
+const DOCK_AVATAR: f32 = 24.0;
+const DOCK_STEP: f32 = 28.0;
+const DOCK_OVERFLOW: f32 = 42.0;
+pub(crate) const DOCK_PARTICIPANT_HEIGHT: f32 = 28.0;
+
+fn dock_visible_avatars(width: f32, count: usize) -> usize {
+    let capacity = ((width + DOCK_STEP - DOCK_AVATAR) / DOCK_STEP) as usize;
+    if count <= capacity { count } else { ((width - DOCK_OVERFLOW) / DOCK_STEP) as usize }
+}
+
 /// Joining: how long Discord gets to give you a working call.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// Waits before each automatic rejoin after a call dropped (like Discord's client).
@@ -1076,6 +1086,7 @@ impl RustCord {
     pub fn voice_panel(&mut self, ui: &mut Ui, t: &Theme) -> bool {
         let Some(v) = self.voice.as_ref() else { return false };
         ui.spacing_mut().item_spacing.y = 0.0;
+        let (channel_id, guild) = (v.channel, v.guild);
         let (connected, ping, stats_open) = (v.connected, v.ping, v.stats_open);
         let rejoining = v.rejoin.is_some() || v.attempt > 0 && !connected;
         let channel = self.store.channels.get(&v.channel).map(crate::store::Store::channel_label).unwrap_or_default();
@@ -1108,8 +1119,16 @@ impl RustCord {
             Some(ms) => format!("{ms} ms"),
             None => "Measuring ping…".into(),
         };
-        let sresp = if stats_open { sresp } else { sresp.on_hover_text(tip) };
-        let toggle_stats = sresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+        let signal = Rect::from_min_size(status.min, vec2(23.0, status.height()));
+        let sresp = if stats_open {
+            sresp
+        } else if sresp.hovered() && ui.rect_contains_pointer(signal) {
+            egui::show_tooltip_for(ui.ctx(), ui.layer_id(), sresp.id, &signal, |ui| { ui.label(tip); });
+            sresp
+        } else {
+            sresp.on_hover_text(tip)
+        };
+        let toggle_stats = sresp.clicked();
         // Channel / server: opens the call view.
         let line = Rect::from_min_max(pos2(rect.left(), rect.top() + 24.0), pos2(rect.right() - 76.0, rect.bottom()));
         let lresp = ui.interact(line, egui::Id::new("voice_channel_line"), Sense::click());
@@ -1146,6 +1165,7 @@ impl RustCord {
             self.leave_voice();
             return true;
         }
+        let overflow_clicked = self.voice_dock_participants(ui, t, channel_id, guild);
         // Discord's row of call buttons under it: camera, Share Your Screen and the
         // Soundboard (Activities aren't in RustCord, so they aren't shown).
         ui.add_space(8.0);
@@ -1193,7 +1213,7 @@ impl RustCord {
         if camera_clicked {
             self.toggle_camera();
         }
-        if open_view {
+        if open_view || overflow_clicked {
             self.open_call_view();
         }
         if let Some(v) = self.voice.as_mut() {
@@ -1205,6 +1225,75 @@ impl RustCord {
             }
         }
         true
+    }
+
+    /// Draw only users in the active call, never invitees who are still ringing.
+    fn voice_dock_participants(&mut self, ui: &mut Ui, t: &Theme, channel: Id, guild: Option<Id>) -> bool {
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), DOCK_PARTICIPANT_HEIGHT), Sense::hover());
+        let me = self.store.me.as_ref().map(|u| u.id);
+        let ids = self.store.voice.get(&channel).map(Vec::as_slice).unwrap_or_default();
+        // Put self first, including the brief interval before the gateway echoes our join.
+        let ids = me.into_iter().chain(ids.iter().copied().filter(|id| Some(*id) != me));
+        let count = ids.clone().count();
+        let left = row.left() + 6.0;
+        let visible = dock_visible_avatars(row.right() - left, count);
+        let mut profile = None;
+        for (i, id) in ids.take(visible).enumerate() {
+            let is_me = Some(id) == me;
+            let cached = self.profiles.get(&(id, guild)).and_then(|r| r.as_ref().ok());
+            let member_avatar = cached.and_then(|p| p.guild_avatar_hash());
+            let user = if is_me { self.store.me.as_ref() } else { self.store.users.get(&id) }
+                .or_else(|| cached.map(|p| &p.user).filter(|u| u.id == id));
+            let name = self.store.nick_in(guild, Some(channel), id)
+                .unwrap_or_else(|| user.map_or("Loading…", |u| u.display_name()).to_owned());
+            let fallback;
+            let user = match user {
+                Some(user) => user,
+                None => {
+                    fallback = discord::model::User { id, username: name.clone(), ..Default::default() };
+                    &fallback
+                }
+            };
+            let av = Rect::from_min_size(pos2(left + i as f32 * DOCK_STEP, row.top()), vec2(DOCK_AVATAR, DOCK_AVATAR));
+            let resp = ui.interact(av, ui.id().with(("voice_dock_user", id)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let url = self.avatar_uri_with(user, guild, member_avatar, 64, resp.hovered());
+            crate::ui::paint_avatar(ui, av, Some(url), &name);
+            let flags = self.store.voice_flags.get(&id).copied().unwrap_or_default();
+            let muted = flags.server_mute || if is_me { self.self_mute } else { flags.muted };
+            let deafened = flags.server_deaf || if is_me { self.self_deaf } else { flags.deafened };
+            let mut tip = name;
+            for (active, server, glyph, dx, own, moderated) in [
+                (muted, flags.server_mute, crate::style::icon::MIC_OFF, -6.0, "Muted", "Server muted"),
+                (deafened, flags.server_deaf, crate::style::icon::DEAFENED, 6.0, "Deafened", "Server deafened"),
+            ] {
+                if active {
+                    let center = av.center() + vec2(if muted && deafened { dx } else { 0.0 }, 5.0);
+                    ui.painter().circle_filled(center, 5.75, Color32::from_black_alpha(175));
+                    ui.painter().text(center, Align2::CENTER_CENTER, glyph, icon_font(9.0), if server { VOICE_RED } else { Color32::WHITE });
+                    tip.push_str(" · ");
+                    tip.push_str(if server { moderated } else { own });
+                }
+            }
+            if resp.on_hover_text(tip).clicked() {
+                profile = Some((user.clone(), av.right_top() + vec2(8.0, -40.0)));
+            }
+        }
+        if let Some((user, at)) = profile {
+            self.open_profile(user, guild, at);
+        }
+        let hidden = count - visible;
+        if hidden == 0 { return false; }
+        let min = pos2(left + visible as f32 * DOCK_STEP, row.top());
+        let width = DOCK_OVERFLOW.min(row.right() - min.x);
+        if width <= 0.0 { return false; }
+        let rect = Rect::from_min_size(min, vec2(width, DOCK_AVATAR));
+        let resp = ui.interact(rect, ui.id().with("voice_dock_overflow"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 5.0, if resp.hovered() { t.bg_hover } else { t.bg_secondary });
+        p.text(rect.center(), Align2::CENTER_CENTER, format!("+{hidden}"), FontId::proportional(11.0), t.text_muted);
+        resp.on_hover_text(format!("{hidden} more in voice · Open the call")).clicked()
     }
 
     /// Discord's connection stats (click "Voice Connected"): ping over the last
@@ -1346,6 +1435,14 @@ fn ping_graph(ui: &mut Ui, t: &Theme, pings: &[(Instant, u32)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_reserves_overflow_only_when_needed() {
+        assert_eq!(dock_visible_avatars(84.0, 3), 3);
+        assert_eq!(dock_visible_avatars(84.0, 4), 1);
+        assert_eq!(dock_visible_avatars(40.0, 8), 0);
+        assert_eq!(dock_visible_avatars(0.0, 0), 0);
+    }
 
     #[test]
     fn endpoint_names_match_discords() {

@@ -501,7 +501,7 @@ impl RustCord {
     /// The floating user panel's height (Discord's --custom-app-panels-height):
     /// the 56 px account row inside a 1 px border, plus "Voice Connected" in a call.
     pub fn user_panel_height(&self) -> f32 {
-        let voice = if self.voice.is_some() { 100.0 } else { 0.0 };
+        let voice = if self.voice.is_some() { 100.0 + crate::voice_call::DOCK_PARTICIPANT_HEIGHT } else { 0.0 };
         58.0 + voice + self.spotify_panel_height()
     }
 
@@ -543,7 +543,7 @@ impl RustCord {
                 }
                 if in_voice {
                     // Symmetric 8 px padding around the 44 px status/channel row,
-                    // 8 px gap, and 32 px action-button row (= 100 px total).
+                    // participant row, 8 px gap, and 32 px action-button row.
                     let top = Rect::from_min_max(
                         pos2(rect.left() + 8.0, rect.top() + spotify_h + 8.0),
                         pos2(rect.right() - 8.0, account.top() - 8.0),
