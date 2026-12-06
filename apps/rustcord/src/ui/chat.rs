@@ -25,6 +25,7 @@ pub enum UiAction {
     OpenContext { channel: Id, msg: Id, pos: Pos2 },
     Reveal(Id, usize),
     RevealAttachment(Id, Id),
+    HideAttachment(Id, Id),
     LoadOlder(Id),
     Retry(Id),
     SaveEdit,
@@ -1252,6 +1253,9 @@ impl RustCord {
             UiAction::RevealAttachment(message, attachment) => {
                 self.revealed_attachments.insert((message, attachment));
             }
+            UiAction::HideAttachment(message, attachment) => {
+                self.revealed_attachments.remove(&(message, attachment));
+            }
             UiAction::LoadOlder(ch) => self.load_older(ch),
             UiAction::PickMessage { channel, msg } => {
                 if self.picked_msgs.0 != channel {
@@ -2328,7 +2332,25 @@ impl RustCord {
                     ui.painter().text(chip.center(), Align2::CENTER_CENTER, "ALT", FontId::new(12.0, egui::FontFamily::Name(crate::style::BOLD.into())), Color32::WHITE);
                     ui.interact(chip, egui::Id::new(("alt", a.id)), Sense::hover()).on_hover_text(alt);
                 }
-                if r.clicked() {
+                let hide = attachment_spoiler(a) && {
+                    let size = r.rect.width().min(r.rect.height());
+                    let side = size.min(28.0);
+                    let inset = (size - side).min(6.0);
+                    let corner = r.rect.right_top() + vec2(-inset - side, inset);
+                    let rect = Rect::from_min_size(corner, vec2(side, side));
+                    // Keep the eye's hit target registered so a rapid move and
+                    // click still hits it, but only paint it over a hovered image.
+                    let eye = ui.interact(rect, r.id.with("hide_spoiler"), Sense::click());
+                    if ui.rect_contains_pointer(r.rect) {
+                        let alpha = if eye.hovered() { 230 } else { 175 };
+                        ui.painter().rect_filled(rect, 4.0, Color32::from_black_alpha(alpha));
+                        ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon::EYE_SLASH, icon_font(side.min(16.0)), Color32::WHITE);
+                    }
+                    eye.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Hide spoiler").clicked()
+                };
+                if hide {
+                    actions.push(UiAction::HideAttachment(message, a.id));
+                } else if r.clicked() {
                     // Open in the viewer, at a size that fits a big window.
                     let natural = (a.width.unwrap_or(1200) as f32, a.height.unwrap_or(800) as f32);
                     let (vw, vh) = fit(natural.0, natural.1, 1600.0, 1000.0);

@@ -1215,7 +1215,7 @@ impl RustCord {
         } else {
             self.store.channels.remove(&channel);
             if self.current_channel == Some(channel) {
-                self.current_channel = None;
+                self.select_channel(None);
                 self.friends_open = true;
                 self.requests_open = true;
             }
@@ -1228,7 +1228,7 @@ impl RustCord {
         self.friends_open = true;
         self.requests_open = false;
         self.store_page = Some(page);
-        self.current_channel = None;
+        self.select_channel(None);
         match page {
             StorePage::Quests => self.backend.send(Command::FetchQuests),
             StorePage::Shop if !matches!(self.shop, Some(Ok(_))) => {
@@ -1252,7 +1252,7 @@ impl RustCord {
         self.friends_open = true;
         self.requests_open = true;
         self.store_page = None;
-        self.current_channel = None;
+        self.select_channel(None);
         let missing: Vec<Id> = self
             .store
             .channels

@@ -2116,6 +2116,8 @@ impl RustCord {
 
     pub fn select_channel(&mut self, channel: Option<Id>) {
         if self.current_channel != channel {
+            // Image spoiler reveals are local to the current channel visit.
+            self.revealed_attachments.clear();
             // Back where you were in that chat, if you'd scrolled up in it.
             self.scroll_restore.set(channel.and_then(|c| self.scroll_marks.borrow().get(&c).map(|&(m, o)| (c, m, o, 0))));
             if let Some((c, m, o, _)) = self.scroll_restore.get() {

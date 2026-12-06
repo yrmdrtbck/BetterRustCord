@@ -1621,7 +1621,7 @@ impl RustCord {
             self.friends_open = true;
             self.requests_open = false;
             self.store_page = None;
-            self.current_channel = None;
+            self.select_channel(None);
         }
         // Message Requests, Nitro Home, Shop and Quests: in-app pages.
         use crate::features::StorePage;
@@ -1855,7 +1855,7 @@ impl RustCord {
             self.friends_open = true;
             self.requests_open = false;
             self.store_page = None;
-            self.current_channel = None;
+            self.select_channel(None);
         }
     }
 
