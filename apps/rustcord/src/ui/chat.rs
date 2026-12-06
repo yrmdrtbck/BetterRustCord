@@ -30,6 +30,7 @@ pub enum UiAction {
     Retry(Id),
     SaveEdit,
     CancelEdit,
+    PickEditFiles,
     SelectChannel(Id),
     React { channel: Id, msg: Id, emoji: ReactionEmoji },
     Reply { channel: Id, msg: Id },
@@ -576,7 +577,7 @@ fn inline_emoji(ui: &mut Ui, url: String, text_size: f32, emoji_size: f32) -> Re
 }
 
 pub(super) fn attachment_spoiler(a: &Attachment) -> bool {
-    a.filename.starts_with(crate::features::ATTACHMENT_SPOILER_PREFIX)
+    a.is_spoiler()
 }
 
 fn attachment_hidden(revealed: &HashSet<(Id, Id)>, message: Id, a: &Attachment) -> bool {
@@ -1269,7 +1270,10 @@ impl RustCord {
             UiAction::Block(user) => self.api("block-user", reqwest::Method::PUT, format!("/users/@me/relationships/{user}"), Some(serde_json::json!({ "type": 2 }))),
             UiAction::Retry(ch) => self.retry_load(ch),
             UiAction::SaveEdit => self.save_edit(),
-            UiAction::CancelEdit => self.editing = None,
+            UiAction::CancelEdit => {
+                if self.editing.as_ref().is_some_and(|e| !e.sending) { self.editing = None; }
+            }
+            UiAction::PickEditFiles => self.pick_edit_files(),
             UiAction::JumpTo { channel, msg } => self.jump_to_message(channel, msg, 0),
             UiAction::OpenPins(ch) => self.open_pins(ch),
             UiAction::Wave(ch) => {
@@ -3071,6 +3075,57 @@ impl RustCord {
         }
     }
 
+    fn edit_attachment_rows(&self, ui: &mut Ui, es: &mut EditState, actions: &mut Vec<UiAction>) {
+        use discord::http::MAX_MESSAGE_ATTACHMENTS;
+        let t = &self.theme;
+        ui.add_enabled_ui(!es.sending, |ui| {
+            let mut toggle_removed = None;
+            let mut toggle_spoiler = None;
+            for a in &es.original {
+                let removed = es.removed.contains(&a.id);
+                let name = if a.is_image() { a.filename.trim_start_matches(Attachment::SPOILER_PREFIX) } else { &a.filename };
+                ui.push_id(a.id.0, |ui| ui.horizontal_wrapped(|ui| {
+                    if removed {
+                        ui.label(RichText::new(name).strikethrough().color(t.text_muted));
+                        if ui.add_enabled(es.file_count() < MAX_MESSAGE_ATTACHMENTS, Button::new("Undo removal")).clicked() {
+                            toggle_removed = Some(a.id);
+                        }
+                    } else {
+                        ui.label(name);
+                        if a.is_image() {
+                            let original = a.is_spoiler();
+                            let mut value = es.spoilers.get(&a.id).copied().unwrap_or(original);
+                            let checkbox = ui.checkbox(&mut value, "Spoiler");
+                            let checkbox = if a.filename.starts_with(Attachment::SPOILER_PREFIX) {
+                                checkbox.on_hover_text("Unmarking this legacy spoiler re-uploads the image with a new link.")
+                            } else { checkbox };
+                            if checkbox.changed() { toggle_spoiler = Some((a.id, value, original)); }
+                        }
+                        if ui.small_button("Remove").clicked() { toggle_removed = Some(a.id); }
+                    }
+                }));
+            }
+            if let Some(id) = toggle_removed {
+                if !es.removed.remove(&id) { es.removed.insert(id); }
+            }
+            if let Some((id, value, original)) = toggle_spoiler {
+                if value == original { es.spoilers.remove(&id); } else { es.spoilers.insert(id, value); }
+            }
+            let mut remove = None;
+            for (i, upload) in es.uploads.iter_mut().enumerate() {
+                ui.push_id(("new", i), |ui| ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("{} (new)", upload.name));
+                    if upload.is_image { ui.checkbox(&mut upload.spoiler, "Spoiler"); }
+                    if ui.small_button("Remove").clicked() { remove = Some(i); }
+                }));
+            }
+            if let Some(i) = remove { es.uploads.remove(i); }
+            if ui.add_enabled(es.file_count() < MAX_MESSAGE_ATTACHMENTS, Button::new("Add files…")).clicked() {
+                actions.push(UiAction::PickEditFiles);
+            }
+        });
+    }
+
     fn message_body(
         &self,
         ui: &mut Ui,
@@ -3082,17 +3137,18 @@ impl RustCord {
     ) {
         let t = &self.theme;
 
-        if let Some(es) = editing.as_mut().filter(|e| e.msg == m.id) {
+        let editing_this = editing.as_ref().is_some_and(|e| e.channel == m.channel_id && e.msg == m.id);
+        if let Some(es) = editing.as_mut().filter(|_| editing_this) {
             let id = egui::Id::new(("edit", m.id.0));
             let has_focus = ui.memory(|mem| mem.has_focus(id));
-            let save = has_focus && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter));
-            let mut cancel = ui.input(|i| i.key_pressed(Key::Escape));
+            let save = !es.sending && has_focus && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter));
+            let mut cancel = !es.sending && ui.input(|i| i.key_pressed(Key::Escape));
             Frame::none()
                 .fill(t.input_bg)
                 .rounding(8.0)
                 .inner_margin(Margin::symmetric(12.0, 8.0))
                 .show(ui, |ui| {
-                    let r = ui.add(
+                    let r = ui.add_enabled(!es.sending,
                         TextEdit::multiline(&mut es.text)
                             .id(id)
                             .frame(false)
@@ -3105,14 +3161,16 @@ impl RustCord {
                         es.focus = false;
                     }
                 });
+            self.edit_attachment_rows(ui, es, actions);
+            if es.sending { ui.label(RichText::new("Saving…").size(11.5).color(t.text_muted)); }
             let mut save_click = false;
-            ui.horizontal(|ui| {
+            ui.add_enabled_ui(!es.sending, |ui| ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 ui.label(RichText::new("escape to").size(11.5).color(t.text_muted));
                 cancel |= ui.link(RichText::new("cancel").size(11.5)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
                 ui.label(RichText::new("• enter to").size(11.5).color(t.text_muted));
                 save_click = ui.link(RichText::new("save").size(11.5)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
-            });
+            }));
             if save || save_click {
                 actions.push(UiAction::SaveEdit);
             } else if cancel {
@@ -3231,7 +3289,7 @@ impl RustCord {
             }
         }
 
-        self.attachments_ui(ui, m.id, &m.attachments, actions);
+        if !editing_this { self.attachments_ui(ui, m.id, &m.attachments, actions); }
 
         // Stickers.
         // Discord's "Play sticker animations": 0 always, 1 on hover, 2 never.

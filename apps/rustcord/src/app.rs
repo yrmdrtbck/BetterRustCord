@@ -5,8 +5,9 @@ use crate::backend::{Backend, Command, Event};
 use crate::store::Store;
 use crate::style::{self, Theme};
 use discord::gateway::GatewayEvent;
+use discord::http::{AttachmentEdit, MAX_MESSAGE_ATTACHMENTS};
 use discord::model::{
-    AllowedMentions, Id, LocalMeta, Message, MessageReference, OutgoingMessage, ReactionEmoji,
+    AllowedMentions, Attachment, Id, LocalMeta, Message, MessageReference, OutgoingMessage, ReactionEmoji, Upload, UploadData,
 };
 use eframe::egui::{self, Pos2};
 use rencord::theme::Translation;
@@ -79,8 +80,58 @@ pub struct EditState {
     pub channel: Id,
     pub msg: Id,
     pub text: String,
+    original_text: String,
     /// Focus the edit box on the next frame it's drawn.
     pub focus: bool,
+    pub original: Vec<Attachment>,
+    pub removed: HashSet<Id>,
+    pub spoilers: HashMap<Id, bool>,
+    pub uploads: Vec<crate::features::PendingUpload>,
+    pub sending: bool,
+    other_payload: bool,
+}
+
+impl EditState {
+    fn new(m: &Message) -> Self {
+        Self {
+            channel: m.channel_id, msg: m.id, text: m.content.clone(), original_text: m.content.clone(), focus: true,
+            original: m.attachments.clone(), removed: HashSet::new(), spoilers: HashMap::new(),
+            uploads: Vec::new(), sending: false,
+            other_payload: !m.sticker_items.is_empty() || !m.components.is_empty(),
+        }
+    }
+
+    pub fn file_count(&self) -> usize {
+        self.original.len() - self.removed.len() + self.uploads.len()
+    }
+
+    fn has_attachment_changes(&self) -> bool {
+        !self.removed.is_empty() || !self.spoilers.is_empty() || !self.uploads.is_empty()
+    }
+
+    fn can_save(&self, text: &str) -> bool {
+        !text.trim().is_empty() || self.file_count() > 0 || self.other_payload
+    }
+}
+
+#[cfg(test)]
+mod attachment_edit_tests {
+    use super::*;
+
+    #[test]
+    fn edit_attachments_allows_empty_text_if_a_file_remains() {
+        let file = discord::model::Attachment { id: Id(3), filename: "image.png".into(), ..Default::default() };
+        let m = Message { channel_id: Id(1), id: Id(2), content: "caption".into(), attachments: vec![file], ..Default::default() };
+        let mut edit = EditState::new(&m);
+        assert!(!edit.has_attachment_changes());
+        edit.text.clear();
+        assert!(edit.can_save(&edit.text));
+        edit.removed.insert(Id(3));
+        assert!(edit.has_attachment_changes());
+        assert!(!edit.can_save(&edit.text));
+        edit.text = "caption".into();
+        assert!(edit.can_save(&edit.text));
+    }
 }
 
 /// Stand-in "server" ID for the Favourites server (no real guild has it).
@@ -1463,6 +1514,17 @@ impl RustCord {
                 self.toast(format!("Message failed to send: {error}"), true);
             }
             Event::Error(e) => self.toast(e, true),
+            Event::MessageEdit { channel, id, result } => {
+                let active = self.editing.as_ref().is_some_and(|e| e.channel == channel && e.msg == id && e.sending);
+                match result {
+                    Ok(()) if active => self.editing = None,
+                    Ok(()) => {},
+                    Err(error) => {
+                        if let Some(e) = self.editing.as_mut().filter(|_| active) { e.sending = false; }
+                        self.toast(format!("Couldn't edit message: {error}"), true);
+                    }
+                }
+            }
             Event::Bytes { url, result } if self.soundboard.pending.contains_key(&url) => {
                 self.soundboard_bytes(&url, result.as_ref().ok().cloned());
                 if let Ok(bytes) = result {
@@ -2012,6 +2074,10 @@ impl RustCord {
                 let Some(old) = self.store.message(channel, id).cloned() else { return };
                 let mut new = old.clone();
                 new.apply_partial(&d);
+                self.revealed_attachments.retain(|(msg, attachment)| *msg != id || {
+                    old.attachments.iter().any(|a| a.id == *attachment && a.is_spoiler())
+                        && new.attachments.iter().any(|a| a.id == *attachment && a.is_spoiler())
+                });
                 self.rencord.message_update(&old, &mut new);
                 if let Some(slot) = self.store.message_mut(channel, id) {
                     *slot = new;
@@ -3177,25 +3243,65 @@ impl RustCord {
     }
 
     pub fn start_edit(&mut self, channel: Id, msg: Id) {
+        if self.editing.as_ref().is_some_and(|e| e.sending || (e.channel == channel && e.msg == msg)) { return; }
         let Some(m) = self.store.message(channel, msg) else { return };
-        self.editing = Some(EditState { channel, msg, text: m.content.clone(), focus: true });
+        if Some(m.author.id) != self.store.me_id() || m.meta.deleted || m.meta.pending || m.meta.failed { return; }
+        self.editing = Some(EditState::new(m));
     }
 
     pub fn save_edit(&mut self) {
-        let Some(mut e) = self.editing.take() else { return };
-        let unchanged = self.store.message(e.channel, e.msg).is_some_and(|m| m.content == e.text);
-        if unchanged {
+        let Some(e) = self.editing.as_mut().filter(|e| !e.sending) else { return };
+        let Some(m) = self.store.message(e.channel, e.msg).filter(|m| Some(m.author.id) == self.store.me_id() && !m.meta.deleted) else { return };
+        let changed_files = e.has_attachment_changes();
+        let changed_text = e.text != e.original_text;
+        if !changed_text && !changed_files {
+            self.editing = None;
             return;
         }
-        if e.text.trim().is_empty() {
-            self.backend.send(Command::Delete { channel: e.channel, id: e.msg });
-            return;
-        }
-        if !self.rencord.before_edit(e.channel, &mut e.text) {
+        let mut text = e.text.clone();
+        if changed_text && !self.rencord.before_edit(e.channel, &mut text) {
             self.toast("A Rencord plugin blocked this edit.", false);
             return;
         }
-        self.backend.send(Command::Edit { channel: e.channel, id: e.msg, content: e.text });
+        let content = (changed_text && text != m.content).then_some(text);
+        if !e.can_save(content.as_deref().unwrap_or(&m.content)) {
+            self.toast("Keep some text or an attachment. Use Delete to remove the message.", true);
+            return;
+        }
+        if e.file_count() > MAX_MESSAGE_ATTACHMENTS {
+            self.toast("A message can have up to 10 attachments.", true);
+            return;
+        }
+        let attachments = changed_files.then(|| AttachmentEdit {
+            original: e.original.clone(), removed: e.removed.clone(), spoilers: e.spoilers.clone(),
+            uploads: e.uploads.iter().map(|u| Upload { filename: u.filename(), data: u.data.clone() }).collect(),
+        });
+        if content.is_none() && attachments.is_none() { self.editing = None; return; }
+        e.sending = true;
+        self.backend.send(Command::Edit { channel: e.channel, id: e.msg, content, attachments });
+    }
+
+    pub fn pick_edit_files(&mut self) {
+        let Some(e) = self.editing.as_ref().filter(|e| !e.sending) else { return };
+        let perms = self.store.channels.get(&e.channel).and_then(|c| self.store.channel_perms(c));
+        if perms.is_some_and(|p| p & discord::model::permissions::ATTACH_FILES == 0) {
+            self.toast("You don't have permission to attach files.", true);
+            return;
+        }
+        let Some(paths) = rfd::FileDialog::new().set_title("Add files to message").pick_files() else { return };
+        for path in paths {
+            let Some(e) = self.editing.as_mut() else { break };
+            if e.file_count() >= MAX_MESSAGE_ATTACHMENTS {
+                self.toast("A message can have up to 10 attachments.", true);
+                break;
+            }
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+            match std::fs::metadata(&path) {
+                Ok(m) if m.is_file() => e.uploads.push(crate::features::PendingUpload::new(name, UploadData::Disk(path), m.len(), 0)),
+                Ok(_) => self.toast(format!("{name} isn't a file."), true),
+                Err(err) => self.toast(format!("Couldn't read {name}: {err}"), true),
+            }
+        }
     }
 
     pub fn delete_message(&mut self, channel: Id, msg: Id) {

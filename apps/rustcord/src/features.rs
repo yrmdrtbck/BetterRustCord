@@ -224,7 +224,7 @@ pub struct PendingUpload {
 pub(crate) const ATTACHMENT_SPOILER_PREFIX: &str = "SPOILER_";
 
 impl PendingUpload {
-    fn new(name: String, data: discord::model::UploadData, size: u64, n: u64) -> Self {
+    pub(crate) fn new(name: String, data: discord::model::UploadData, size: u64, n: u64) -> Self {
         let is_image = is_image_name(&name);
         let spoiler = is_image && name.starts_with(ATTACHMENT_SPOILER_PREFIX);
         let uri = format!("bytes://upload/{n}/{name}");

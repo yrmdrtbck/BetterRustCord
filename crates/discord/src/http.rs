@@ -1,15 +1,88 @@
 //! Discord REST client with 429 handling.
 
-use crate::model::{Gif, GuildProfile, Id, Message, OutgoingMessage, ReactionEmoji, UploadData, User, UserProfile};
+use crate::model::{Attachment, Gif, GuildProfile, Id, Message, OutgoingMessage, ReactionEmoji, Upload, UploadData, User, UserProfile};
 use crate::{guard, ratelimit, reqlog};
 use anyhow::{anyhow, Result};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// The API version Discord's web client speaks (`GLOBAL_ENV.API_VERSION`).
 /// v10 also refuses some of its calls (ringing: "Missing Permissions").
 pub const API_BASE: &str = "https://discord.com/api/v9";
+const EDIT_API_BASE: &str = "https://discord.com/api/v10";
+pub const MAX_MESSAGE_ATTACHMENTS: usize = 10;
+const MAX_SPOILER_REUPLOAD_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct AttachmentEdit {
+    pub original: Vec<Attachment>,
+    pub removed: HashSet<Id>,
+    pub spoilers: HashMap<Id, bool>,
+    pub uploads: Vec<Upload>,
+}
+
+impl AttachmentEdit {
+    pub fn plan<'a>(&self, current: &'a [Attachment]) -> Result<(Vec<Value>, Vec<(&'a Attachment, String)>)> {
+        // The v10 attachments field replaces the entire list. Abort rather than
+        // silently overwrite changes made while this edit was open.
+        if self.original.len() != current.len() || !self.original.iter().zip(current).all(|(a, b)| {
+            a.id == b.id && a.filename == b.filename && a.is_spoiler() == b.is_spoiler()
+        }) {
+            return Err(anyhow!("Attachments changed since you started editing. Reopen the editor to see the current files."));
+        }
+        let mut retained = Vec::new();
+        let mut replace = Vec::new();
+        for a in current {
+            if self.removed.contains(&a.id) { continue; }
+            let mut entry = json!({ "id": a.id });
+            if let Some(&spoiler) = self.spoilers.get(&a.id).filter(|&&s| s != a.is_spoiler()) {
+                if !a.is_image() { return Err(anyhow!("Only image spoilers can be changed here.")); }
+                if !spoiler && a.filename.starts_with(Attachment::SPOILER_PREFIX) {
+                    // Clearing the flag alone cannot remove a legacy filename
+                    // marker. Renaming a retained attachment is not documented.
+                    let name = a.filename.trim_start_matches(Attachment::SPOILER_PREFIX);
+                    if name.is_empty() { return Err(anyhow!("The spoiler image has no usable filename.")); }
+                    replace.push((a, name.to_owned()));
+                    continue;
+                }
+                entry["flags"] = json!((a.flags & !Attachment::SPOILER_FLAG) | if spoiler { Attachment::SPOILER_FLAG } else { 0 });
+            }
+            retained.push(entry);
+        }
+        if retained.len() + replace.len() + self.uploads.len() > MAX_MESSAGE_ATTACHMENTS {
+            return Err(anyhow!("A message can have up to 10 attachments."));
+        }
+        Ok((retained, replace))
+    }
+}
+
+fn edit_payload(content: Option<&str>, retained: Option<&[Value]>, uploads: &[Upload]) -> Value {
+    let mut body = json!({});
+    if let Some(text) = content { body["content"] = json!(text); }
+    if let Some(retained) = retained {
+        let mut attachments = retained.to_vec();
+        attachments.extend(uploads.iter().enumerate().map(|(i, u)| json!({ "id": i, "filename": u.filename })));
+        body["attachments"] = json!(attachments);
+    }
+    body
+}
+fn edit_form(body: &Value, uploads: &[Upload]) -> Result<reqwest::multipart::Form> {
+    use reqwest::multipart::{Form, Part};
+    let mut form = Form::new().text("payload_json", body.to_string());
+    for (i, upload) in uploads.iter().enumerate() {
+        let (body, len) = match &upload.data {
+            UploadData::Memory(bytes) => (reqwest::Body::from(bytes::Bytes::from_owner(bytes.clone())), bytes.len() as u64),
+            UploadData::Disk(path) => (file_body(path.clone()), std::fs::metadata(path)
+                .map_err(|e| anyhow!("couldn't read {}: {e}", upload.filename))?.len()),
+        };
+        form = form.part(format!("files[{i}]"), Part::stream_with_length(body, len)
+            .file_name(upload.filename.clone()).mime_str("application/octet-stream")?);
+    }
+    Ok(form)
+}
+
 /// Discord's answer when a file is over what this account may upload here.
 const FILE_TOO_LARGE: u64 = 40005;
 
@@ -424,7 +497,11 @@ impl Http {
     /// The request behind `request_with`; `held` is how long the caller
     /// already waited before it (history pacing), for the Request Log.
     async fn send_json(&self, method: Method, path: &str, body: Option<Value>, extra: &[(&str, String)], held: Duration) -> Result<Value> {
-        let url = format!("{API_BASE}{path}");
+        self.send_json_at(API_BASE, method, path, body, extra, held).await
+    }
+
+    async fn send_json_at(&self, base: &str, method: Method, path: &str, body: Option<Value>, extra: &[(&str, String)], held: Duration) -> Result<Value> {
+        let url = format!("{base}{path}");
         let route = ratelimit::route_key(&method, path);
         guard::note(&method, path, body.as_ref());
         let mut held = held;
@@ -1074,12 +1151,91 @@ impl Http {
         Ok(())
     }
 
-    pub async fn edit_message(&self, channel: Id, id: Id, content: &str) -> Result<Message> {
+    pub async fn edit_message(&self, channel: Id, id: Id, content: Option<&str>, edit: Option<AttachmentEdit>) -> Result<Message> {
         let path = format!("/channels/{channel}/messages/{id}");
-        Ok(serde_json::from_value(
-            self.request(Method::PATCH, &path, Some(json!({ "content": content })))
-                .await?,
-        )?)
+        let Some(mut edit) = edit else {
+            let body = edit_payload(content, None, &[]);
+            return Ok(serde_json::from_value(self.request(Method::PATCH, &path, Some(body)).await?)?);
+        };
+        let read = || self.send_json_at(EDIT_API_BASE, Method::GET, &path, None, &[], Duration::ZERO);
+        let current: Message = serde_json::from_value(read().await?)?;
+        let (retained, replace) = edit.plan(&current.attachments)?;
+        let mut descriptions = Vec::new();
+        let mut budget = MAX_SPOILER_REUPLOAD_BYTES;
+        for (a, filename) in replace {
+            if a.size == 0 || a.size > budget {
+                return Err(anyhow!("Can't re-upload this spoiler image: missing size or 32 MiB edit limit exceeded."));
+            }
+            budget -= a.size;
+            let data = self.spoiler_image_bytes(channel, a).await?;
+            descriptions.push((edit.uploads.len(), a.description.clone()));
+            edit.uploads.push(Upload { filename, data: UploadData::Memory(data) });
+        }
+        // A download can take a while. Check the original list again before
+        // replacing it; Discord offers no conditional edit precondition.
+        if !descriptions.is_empty() {
+            let latest: Message = serde_json::from_value(read().await?)?;
+            if latest.attachments.len() != current.attachments.len() || !latest.attachments.iter().zip(&current.attachments).all(|(a, b)| {
+                a.id == b.id && a.filename == b.filename && a.flags == b.flags && a.description == b.description
+            }) {
+                return Err(anyhow!("Attachments changed during the download. Reopen the editor before retrying."));
+            }
+        }
+        let mut body = edit_payload(content, Some(&retained), &edit.uploads);
+        for (i, description) in descriptions {
+            if let Some(text) = description { body["attachments"][retained.len() + i]["description"] = json!(text); }
+        }
+        if edit.uploads.is_empty() {
+            return Ok(serde_json::from_value(self.send_json_at(EDIT_API_BASE, Method::PATCH, &path, Some(body), &[], Duration::ZERO).await?)?);
+        }
+        self.edit_multipart(&path, &body, &edit.uploads).await
+    }
+
+    async fn spoiler_image_bytes(&self, channel: Id, a: &Attachment) -> Result<std::sync::Arc<[u8]>> {
+        let bad_url = || anyhow!("The spoiler image doesn't have an original Discord CDN link.");
+        let url = reqwest::Url::parse(&a.url).map_err(|_| bad_url())?;
+        let folder = format!("/attachments/{channel}/{}/", a.id);
+        // Verify this is the original attachment, not a proxy or a link from
+        // message content. Do not send auth, follow redirects, or log the URL.
+        if url.scheme() != "https" || url.host_str() != Some("cdn.discordapp.com") || url.port().is_some()
+            || !url.username().is_empty() || url.password().is_some() || !url.path().starts_with(&folder) {
+            return Err(bad_url());
+        }
+        let cdn = Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+        let mut response = cdn.get(url).timeout(Duration::from_secs(60)).send().await.map_err(|e| anyhow!("Couldn't download the spoiler image ({})", net_error(e)))?;
+        if !response.status().is_success() {
+            return Err(anyhow!("Couldn't download the spoiler image ({})", response.status()));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| anyhow!("Couldn't read the spoiler image ({})", net_error(e)))? {
+            if (bytes.len() + chunk.len()) as u64 > a.size { return Err(anyhow!("The spoiler image size changed.")); }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.len() as u64 != a.size { return Err(anyhow!("The spoiler image download was incomplete.")); }
+        Ok(bytes.into())
+    }
+
+    async fn edit_multipart(&self, path: &str, body: &Value, uploads: &[Upload]) -> Result<Message> {
+        let method = Method::PATCH;
+        let route = ratelimit::route_key(&method, path);
+        guard::note(&method, path, Some(body));
+        for _ in 0..3 {
+            let form = edit_form(body, uploads)?;
+            let waiting = Instant::now();
+            ratelimit::acquire(&route).await;
+            let mut trace = Sent::start(&method, path, waiting.elapsed());
+            let mut req = self.client.patch(format!("{EDIT_API_BASE}{path}")).multipart(form).timeout(Duration::from_secs(1800));
+            if let Some(token) = self.token() { req = req.header("Authorization", token); }
+            if let Some(locale) = account_locale() { req = req.header("x-discord-locale", locale); }
+            let Some((status, text)) = answer(req, &route, &mut trace).await? else { continue };
+            if !status.is_success() {
+                let parsed = serde_json::from_str::<Value>(&text).unwrap_or_default();
+                let message = if parsed.is_null() { text } else { Self::error_message(&parsed) };
+                return Err(ApiError { status: status.as_u16(), code: parsed["code"].as_u64(), message }.into());
+            }
+            return Ok(serde_json::from_str(&text)?);
+        }
+        Err(anyhow!("Rate limited too many times while editing the message."))
     }
 
     pub async fn delete_message(&self, channel: Id, id: Id) -> Result<()> {
@@ -1116,6 +1272,56 @@ impl Http {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_attachments_keeps_ids_and_indexes_uploads() {
+        let uploads = [crate::model::Upload { filename: "new.png".into(), data: UploadData::Memory(vec![1].into()) }];
+        let entries = [json!({"id":"123"}), json!({"id":"456","flags":12})];
+        assert_eq!(edit_payload(Some(""), Some(&entries), &uploads), json!({
+            "content":"", "attachments":[{"id":"123"},{"id":"456","flags":12},{"id":0,"filename":"new.png"}]
+        }));
+    }
+
+    #[test]
+    fn edit_attachments_distinguishes_omission_from_removal() {
+        assert_eq!(edit_payload(Some("text"), None, &[]), json!({"content":"text"}));
+        assert_eq!(edit_payload(None, Some(&[]), &[]), json!({"attachments":[]}));
+    }
+
+    #[tokio::test]
+    async fn edit_attachments_multipart_contains_payload_and_named_file() {
+        use futures_util::TryStreamExt;
+        let uploads = [Upload { filename: "new.png".into(), data: UploadData::Memory(b"upload-data".to_vec().into()) }];
+        let body = edit_payload(None, Some(&[json!({"id":"123"})]), &uploads);
+        let bytes = edit_form(&body, &uploads).unwrap().into_stream().try_fold(Vec::new(), |mut all, part| async move {
+            all.extend_from_slice(&part);
+            Ok(all)
+        }).await.unwrap();
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        assert!(wire.contains("name=\"payload_json\"\r\n\r\n"));
+        assert!(wire.contains(&body.to_string()));
+        assert!(wire.contains("name=\"files[0]\"; filename=\"new.png\""));
+        assert!(wire.contains("\r\n\r\nupload-data\r\n"));
+    }
+
+    #[test]
+    fn edit_attachments_preserves_ordinary_ids_and_replaces_only_legacy_unspoiler() {
+        let plain = crate::model::Attachment { id: Id(24), filename: "plain.png".into(), ..Default::default() };
+        let flagged = crate::model::Attachment { id: Id(25), filename: "flagged.png".into(), flags: 12, ..Default::default() };
+        let legacy = crate::model::Attachment { id: Id(26), filename: "SPOILER_legacy.png".into(), ..Default::default() };
+        let removed = crate::model::Attachment { id: Id(27), filename: "removed.txt".into(), ..Default::default() };
+        let current = vec![plain, flagged, legacy, removed];
+        let draft = AttachmentEdit {
+            original: current.clone(), removed: [Id(27)].into(),
+            spoilers: [(Id(24), true), (Id(25), false), (Id(26), false)].into(), uploads: vec![],
+        };
+        let (retained, replace) = draft.plan(&current).unwrap();
+        assert_eq!(retained, vec![json!({"id":"24","flags":8}), json!({"id":"25","flags":4})]);
+        assert_eq!(replace.len(), 1);
+        assert_eq!(replace[0].0.id, Id(26));
+        assert_eq!(replace[0].1, "legacy.png");
+        assert!(draft.plan(&current[..3]).is_err());
+    }
 
     /// A token Discord replaced reaches the copies tasks already hold.
     #[test]
