@@ -9,7 +9,7 @@ use crate::markdown::{self, Block, Inline, LineKind};
 use crate::store::Store;
 use crate::style::{bold, icon, icon_font};
 use discord::model::{channel_kind, Attachment, Channel, DeletedStyle, Id, Message, Reaction, ReactionEmoji, User};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Button, CentralPanel, Color32, CursorIcon, FontId, Frame, Key, Label, Layout,
     Margin, Modifiers, Order, Pos2, Rect, Response, RichText, Rounding, ScrollArea, Sense, Shape, Stroke, TextEdit,
@@ -24,6 +24,7 @@ pub enum UiAction {
     Wave(Id),
     OpenContext { channel: Id, msg: Id, pos: Pos2 },
     Reveal(Id, usize),
+    RevealAttachment(Id, Id),
     LoadOlder(Id),
     Retry(Id),
     SaveEdit,
@@ -573,6 +574,41 @@ fn inline_emoji(ui: &mut Ui, url: String, text_size: f32, emoji_size: f32) -> Re
     resp
 }
 
+pub(super) fn attachment_spoiler(a: &Attachment) -> bool {
+    a.filename.starts_with(crate::features::ATTACHMENT_SPOILER_PREFIX)
+}
+
+fn attachment_hidden(revealed: &HashSet<(Id, Id)>, message: Id, a: &Attachment) -> bool {
+    attachment_spoiler(a) && !revealed.contains(&(message, a.id))
+}
+
+/// The same attachment may appear as an embed or pasted link with a different
+/// size/signature query, or on Discord's CDN rather than its media proxy.
+pub(super) fn spoiler_attachment_for_url<'a>(m: &'a Message, url: &str) -> Option<&'a Attachment> {
+    fn identity(url: &str) -> &str {
+        let bare = url.split(['?', '#']).next().unwrap_or(url);
+        bare.strip_prefix("https://cdn.discordapp.com")
+            .or_else(|| bare.strip_prefix("https://media.discordapp.net"))
+            .filter(|path| path.starts_with("/attachments/"))
+            .unwrap_or(bare)
+    }
+    let url = identity(url);
+    if url.is_empty() {
+        return None;
+    }
+    m.attachments.iter().chain(m.message_snapshots.iter().flat_map(|s| &s.message.attachments)).find(|a| {
+        attachment_spoiler(a) && (identity(&a.url) == url || identity(&a.proxy_url) == url)
+    })
+}
+
+pub(super) fn embed_duplicates_spoiler_attachment(m: &Message, e: &discord::model::Embed) -> bool {
+    e.url.as_deref().into_iter().chain(
+        [&e.image, &e.thumbnail, &e.video].into_iter().flatten().flat_map(|media| {
+            std::iter::once(media.url.as_str()).chain(media.proxy_url.as_deref())
+        }),
+    ).any(|url| spoiler_attachment_for_url(m, url).is_some())
+}
+
 /// Discord's spoiler colours: (hidden, hidden + hovered, revealed).
 pub(super) fn spoiler_colors(t: &crate::style::Theme) -> (Color32, Color32, Color32) {
     let (mut hidden, mut hover) = (Color32::from_rgb(103, 102, 112), Color32::from_rgb(132, 133, 141));
@@ -649,11 +685,14 @@ fn menu_separator(ui: &mut Ui, t: &crate::style::Theme) {
 
 /// A pending upload: preview, name, size and a trash button that overhangs
 /// the top-right corner (Serein's design).
-fn upload_tile(ui: &mut Ui, t: &crate::style::Theme, u: &crate::features::PendingUpload) -> bool {
+fn upload_tile(ui: &mut Ui, t: &crate::style::Theme, u: &mut crate::features::PendingUpload) -> bool {
     let (rect, _) = ui.allocate_exact_size(vec2(176.0, 168.0), Sense::hover());
     ui.painter().rect(rect, 8.0, t.bg_secondary, Stroke::new(1.0_f32, t.bg_tertiary));
     let preview = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(160.0, 108.0));
-    if let (true, discord::model::UploadData::Memory(bytes)) = (u.is_image, &u.data) {
+    if u.spoiler {
+        ui.painter().rect_filled(preview, 4.0, spoiler_colors(t).0);
+        ui.painter().text(preview.center(), Align2::CENTER_CENTER, "SPOILER", FontId::proportional(15.0), t.header_primary);
+    } else if let (true, discord::model::UploadData::Memory(bytes)) = (u.is_image, &u.data) {
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(preview)
@@ -684,6 +723,15 @@ fn upload_tile(ui: &mut Ui, t: &crate::style::Theme, u: &crate::features::Pendin
         t.text_muted,
     );
     let trash = Rect::from_min_size(pos2(rect.right() - 26.0, rect.top() - 10.0), vec2(36.0, 36.0));
+    if u.is_image {
+        let toggle = trash.translate(vec2(-40.0, 0.0));
+        let label = if u.spoiler { "Remove spoiler mark" } else { "Mark as spoiler" };
+        if ui.put(toggle, Button::new(RichText::new(icon::EYE_SLASH).font(icon_font(16.0))).selected(u.spoiler))
+            .on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label).clicked()
+        {
+            u.spoiler = !u.spoiler;
+        }
+    }
     let resp = ui.interact(trash, egui::Id::new(("upload_trash", &u.uri)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let hovered = resp.hovered();
     ui.painter().rect(trash, 6.0, if hovered { t.danger } else { t.bg_primary }, Stroke::new(1.0_f32, t.bg_tertiary));
@@ -1200,6 +1248,9 @@ impl RustCord {
             }
             UiAction::Reveal(id, k) => {
                 self.revealed.insert((id, k));
+            }
+            UiAction::RevealAttachment(message, attachment) => {
+                self.revealed_attachments.insert((message, attachment));
             }
             UiAction::LoadOlder(ch) => self.load_older(ch),
             UiAction::PickMessage { channel, msg } => {
@@ -2228,27 +2279,24 @@ impl RustCord {
     }
 
     /// Image attachments (up to 550×350, like Discord), audio players and file cards.
-    pub(super) fn attachments_ui(&self, ui: &mut Ui, attachments: &[Attachment], actions: &mut Vec<UiAction>) {
+    pub(super) fn attachments_ui(&self, ui: &mut Ui, message: Id, attachments: &[Attachment], actions: &mut Vec<UiAction>) {
         let t = &self.theme;
         // Narrower than Discord's 550 px where the column is (a pin's card).
         let max_w = ui.available_width().clamp(160.0, 550.0);
         for a in attachments {
             let video = crate::video_player::is_video(&a.filename, a.content_type.as_deref()) && a.width.is_some();
             let proxy = if a.proxy_url.is_empty() { &a.url } else { &a.proxy_url };
-            if (video || a.is_image()) && a.filename.starts_with("SPOILER_") && !self.spoiler_shown((a.id, 0)) {
-                // Discord blurs it under a "SPOILER" tag until clicked.
+            if attachment_hidden(&self.revealed_attachments, message, a) {
+                // Do not load pixels, expose a media target, or open on the reveal click.
                 let (w, h) = fit(a.width.unwrap_or(550) as f32, a.height.unwrap_or(350) as f32, max_w, 350.0);
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
                 ui.painter().rect_filled(rect, 8.0, spoiler_colors(t).0);
-                if proxy.contains("discordapp.") {
-                    egui::Image::new(super::embeds::blurred(proxy)).rounding(8.0).paint_at(ui, rect);
-                }
                 let g = ui.painter().layout_no_wrap("SPOILER".into(), FontId::new(15.0, egui::FontFamily::Name(crate::style::BOLD.into())), Color32::WHITE);
                 let pill = Rect::from_center_size(rect.center(), g.size() + vec2(24.0, 16.0));
                 ui.painter().rect_filled(pill, 20.0, Color32::from_black_alpha(if resp.hovered() { 230 } else { 153 }));
                 ui.painter().galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
                 if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    actions.push(UiAction::Reveal(a.id, 0));
+                    actions.push(UiAction::RevealAttachment(message, a.id));
                 }
             } else if video {
                 // Discord's player; the poster is a still from its media proxy.
@@ -3113,7 +3161,7 @@ impl RustCord {
                             if !s.content.is_empty() {
                                 self.render_markdown(ui, m, &s.content, t.text_normal, false, actions);
                             }
-                            self.attachments_ui(ui, &s.attachments, actions);
+                            self.attachments_ui(ui, m.id, &s.attachments, actions);
                             let origin = m
                                 .message_reference
                                 .as_ref()
@@ -3161,7 +3209,7 @@ impl RustCord {
             }
         }
 
-        self.attachments_ui(ui, &m.attachments, actions);
+        self.attachments_ui(ui, m.id, &m.attachments, actions);
 
         // Stickers.
         // Discord's "Play sticker animations": 0 always, 1 on hover, 2 never.
@@ -3618,6 +3666,12 @@ impl RustCord {
                         }
                     }
                     Inline::Link { text, url, style } => {
+                        if let Some(a) = spoiler_attachment_for_url(m, url).filter(|a| attachment_hidden(&self.revealed_attachments, m.id, a)) {
+                            if ui.button("Reveal spoiler attachment").clicked() {
+                                actions.push(UiAction::RevealAttachment(m.id, a.id));
+                            }
+                            continue;
+                        }
                         let mut rt = RichText::new(text).family(crate::style::markup_family(style.bold, style.italic)).size(size).color(t.text_link).line_height(lh);
                         if style.underline || super::UNDERLINE_LINKS.load(std::sync::atomic::Ordering::Relaxed) {
                             rt = rt.underline();
@@ -3861,15 +3915,16 @@ impl RustCord {
             .inner_margin(Margin { left: 1.0, right: 1.0, top: 1.0, bottom: 1.0 })
             .show(ui, |ui| {
                 // Pending uploads tray.
-                if let Some(list) = self.uploads.get(&ch).filter(|l| !l.is_empty()) {
+                if let Some(list) = self.uploads.get_mut(&ch).filter(|l| !l.is_empty()) {
                     ScrollArea::horizontal().id_salt(("uploads", ch.0)).show(ui, |ui| {
                         ui.vertical(|ui| {
                             ui.add_space(20.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 16.0;
                                 ui.add_space(12.0);
-                                for (i, u) in list.iter().enumerate() {
-                                    if upload_tile(ui, &t, u) {
+                                for (i, u) in list.iter_mut().enumerate() {
+                                    let id = egui::Id::new(&u.uri);
+                                    if ui.push_id(id, |ui| upload_tile(ui, &t, u)).inner {
                                         remove = Some(i);
                                     }
                                 }
@@ -4783,6 +4838,20 @@ impl RustCord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_attachment_reveal_is_scoped_to_its_message_and_id() {
+        let photo = Attachment { id: Id(20), filename: "SPOILER_demo.png".into(), ..Default::default() };
+        let plain = Attachment { id: Id(21), filename: "demo.png".into(), ..Default::default() };
+        let mut revealed = Default::default();
+        assert!(attachment_hidden(&revealed, Id(10), &photo));
+        assert!(!attachment_hidden(&revealed, Id(10), &plain));
+        revealed.insert((Id(10), photo.id));
+        assert!(!attachment_hidden(&revealed, Id(10), &photo));
+        assert!(attachment_hidden(&revealed, Id(11), &photo));
+        let other = Attachment { id: Id(22), ..photo.clone() };
+        assert!(attachment_hidden(&revealed, Id(10), &other));
+    }
 
     #[test]
     fn shift_delete_for_other_authors_requires_effective_channel_permission() {

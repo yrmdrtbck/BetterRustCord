@@ -206,6 +206,7 @@ pub struct RustCord {
     pub editing: Option<EditState>,
     pub context_menu: Option<ContextMenu>,
     pub revealed: HashSet<(Id, usize)>,
+    pub revealed_attachments: HashSet<(Id, Id)>,
     /// Message whose hover toolbar was drawn last frame, and where. The
     /// toolbar overlaps the message above, so it needs to keep hover.
     pub hover_toolbar: std::cell::Cell<Option<(Id, egui::Rect)>>,
@@ -648,6 +649,7 @@ impl RustCord {
             editing: None,
             context_menu: None,
             revealed: HashSet::new(),
+            revealed_attachments: HashSet::new(),
             hover_toolbar: std::cell::Cell::new(None),
             picked_msgs: Default::default(),
             picking: false,
@@ -1236,6 +1238,7 @@ impl RustCord {
         self.member_windows.clear();
         self.request_previews.clear();
         self.revealed.clear();
+        self.revealed_attachments.clear();
         self.unread_marker.clear();
         self.calls.clear();
         self.dismissed_calls.clear();
@@ -3105,7 +3108,7 @@ impl RustCord {
             .remove(&channel)
             .unwrap_or_default()
             .into_iter()
-            .map(|u| discord::model::Upload { filename: u.name, data: u.data })
+            .map(crate::features::PendingUpload::into_upload)
             .collect();
         if out.content.trim().is_empty() && out.uploads.is_empty() {
             return;

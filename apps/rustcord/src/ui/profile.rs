@@ -2107,8 +2107,8 @@ impl RustCord {
         ui.painter().text(button.center(), Align2::CENTER_CENTER, "View Full Profile", crate::style::medium(16.0), t.header_primary);
         full_profile |= resp.clicked();
         for a in actions {
-            if let UiAction::Reveal(id, k) = a {
-                self.revealed.insert((id, k));
+            if matches!(a, UiAction::Reveal(..) | UiAction::RevealAttachment(..)) {
+                self.apply_action(a);
             }
         }
         if let Some(add) = friend {
@@ -2256,8 +2256,8 @@ impl RustCord {
             p.dm_draft = draft;
         }
         for a in actions {
-            if let UiAction::Reveal(id, k) = a {
-                self.revealed.insert((id, k));
+            if matches!(a, UiAction::Reveal(..) | UiAction::RevealAttachment(..)) {
+                self.apply_action(a);
             }
         }
         if out.message {
@@ -2901,8 +2901,8 @@ impl RustCord {
             self.api("orbs-balance", reqwest::Method::GET, "/users/@me/virtual-currency/balance", None);
         }
         for a in actions {
-            if let UiAction::Reveal(id, k) = a {
-                self.revealed.insert((id, k));
+            if matches!(a, UiAction::Reveal(..) | UiAction::RevealAttachment(..)) {
+                self.apply_action(a);
             }
         }
         let custom_now = self.store.my_custom.clone();
@@ -3383,8 +3383,8 @@ impl RustCord {
             });
         });
         for a in actions {
-            if let UiAction::Reveal(id, k) = a {
-                self.revealed.insert((id, k));
+            if matches!(a, UiAction::Reveal(..) | UiAction::RevealAttachment(..)) {
+                self.apply_action(a);
             }
         }
         if let Some(fp) = self.full_profile.as_mut() {
@@ -3769,8 +3769,8 @@ impl RustCord {
             }
         });
         for a in actions {
-            if let UiAction::Reveal(id, k) = a {
-                self.revealed.insert((id, k));
+            if matches!(a, UiAction::Reveal(..) | UiAction::RevealAttachment(..)) {
+                self.apply_action(a);
             }
         }
         if let Some(fp) = self.full_profile.as_mut() {

@@ -473,7 +473,7 @@ impl RustCord {
                         if !m.content.is_empty() && !super::chat::link_only_media(m) {
                             self.render_markdown_sized(ui, m, &m.content, 16.0, t.text_normal, actions);
                         }
-                        self.attachments_ui(ui, &m.attachments, actions);
+                        self.attachments_ui(ui, m.id, &m.attachments, actions);
                         self.embeds_ui(ui, m, actions);
                     });
                 });

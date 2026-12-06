@@ -101,10 +101,26 @@ fn tag_emoji(tag: &ForumTag) -> Option<String> {
 
 /// A picture from the post's first message, cut to the 72 px thumbnail.
 fn thumbnail(m: &Message) -> Option<String> {
-    let url = m.attachments.iter().find(|a| a.is_image()).map(|a| a.proxy_url.clone()).filter(|u| !u.is_empty()).or_else(|| {
-        m.embeds.iter().find_map(|e| e.thumbnail.as_ref().or(e.image.as_ref())).and_then(|i| i.proxy_url.clone())
+    let url = m.attachments.iter().find(|a| a.is_image() && !super::chat::attachment_spoiler(a)).map(|a| a.proxy_url.clone()).filter(|u| !u.is_empty()).or_else(|| {
+        m.embeds.iter().filter(|e| !super::chat::embed_duplicates_spoiler_attachment(m, e)).find_map(|e| e.thumbnail.as_ref().or(e.image.as_ref())).and_then(|i| i.proxy_url.clone())
     })?;
     Some(format!("{url}{}width=144&height=144", if url.contains('?') { '&' } else { '?' }))
+}
+
+#[cfg(test)]
+mod spoiler_tests {
+    use super::*;
+
+    #[test]
+    fn forum_thumbnail_never_uses_a_spoiler_attachment_or_its_duplicate_embed() {
+        let mut m: Message = serde_json::from_value(serde_json::json!({
+            "attachments": [{"id":"4", "filename":"SPOILER_demo.png", "url":"https://example.invalid/attachments/1/4/SPOILER_demo.png?ex=1", "proxy_url":"https://example.invalid/attachments/1/4/SPOILER_demo.png?ex=2"}],
+            "embeds": [{"image":{"url":"https://example.invalid/attachments/1/4/SPOILER_demo.png", "proxy_url":"https://example.invalid/attachments/1/4/SPOILER_demo.png?width=200"}}]
+        })).unwrap();
+        assert_eq!(thumbnail(&m), None);
+        m.attachments[0].filename = "demo.png".into();
+        assert!(thumbnail(&m).is_some());
+    }
 }
 
 /// The reaction a post card shows: the forum's default one (with no count

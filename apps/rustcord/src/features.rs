@@ -216,8 +216,52 @@ pub struct PendingUpload {
     pub data: discord::model::UploadData,
     pub size: u64,
     pub is_image: bool,
+    pub spoiler: bool,
     /// `bytes://` URI so egui can preview it.
     pub uri: String,
+}
+
+pub(crate) const ATTACHMENT_SPOILER_PREFIX: &str = "SPOILER_";
+
+impl PendingUpload {
+    fn new(name: String, data: discord::model::UploadData, size: u64, n: u64) -> Self {
+        let is_image = is_image_name(&name);
+        let spoiler = is_image && name.starts_with(ATTACHMENT_SPOILER_PREFIX);
+        let uri = format!("bytes://upload/{n}/{name}");
+        let name = if spoiler { name.trim_start_matches(ATTACHMENT_SPOILER_PREFIX).to_owned() } else { name };
+        Self { name, data, size, is_image, spoiler, uri }
+    }
+
+    pub fn filename(&self) -> String {
+        if self.spoiler { format!("{ATTACHMENT_SPOILER_PREFIX}{}", self.name) } else { self.name.clone() }
+    }
+
+    pub fn into_upload(self) -> discord::model::Upload {
+        discord::model::Upload { filename: self.filename(), data: self.data }
+    }
+}
+
+#[cfg(test)]
+mod upload_spoiler_tests {
+    use super::*;
+
+    #[test]
+    fn image_spoiler_toggle_changes_only_the_wire_filename() {
+        use discord::model::UploadData;
+        let make = |name| PendingUpload::new(name, UploadData::Memory(vec![1, 2, 3].into()), 3, 0);
+        let mut photo = make("photo.png".into());
+        assert_eq!(photo.filename(), "photo.png");
+        photo.spoiler = true;
+        assert_eq!(photo.name, "photo.png");
+        assert_eq!(photo.into_upload().filename, "SPOILER_photo.png");
+        let mut marked = make("SPOILER_photo.png".into());
+        assert!(marked.spoiler);
+        assert_eq!(marked.filename(), "SPOILER_photo.png");
+        marked.spoiler = false;
+        assert_eq!(marked.filename(), "photo.png");
+        let file = make("SPOILER_notes.txt".into());
+        assert_eq!(file.filename(), "SPOILER_notes.txt");
+    }
 }
 
 pub struct ProfilePopout {
@@ -957,13 +1001,7 @@ impl RustCord {
         }
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        list.push(PendingUpload {
-            uri: format!("bytes://upload/{n}/{name}"),
-            is_image: is_image_name(&name),
-            data,
-            size,
-            name,
-        });
+        list.push(PendingUpload::new(name, data, size, n));
     }
 
     /// Bytes already in memory (a pasted picture).

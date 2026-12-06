@@ -181,9 +181,9 @@ fn spoilered(m: &Message, e: &Embed) -> bool {
 /// Discord merges embeds that share a URL: the first keeps its place and
 /// collects the others' images (a tweet's four pictures). (index, embed,
 /// extra images).
-fn merged(embeds: &[Embed]) -> Vec<(usize, &Embed, Vec<&EmbedMedia>)> {
+fn merged<'a>(embeds: &'a [Embed], message: &Message) -> Vec<(usize, &'a Embed, Vec<&'a EmbedMedia>)> {
     let mut out: Vec<(usize, &Embed, Vec<&EmbedMedia>)> = Vec::new();
-    for (i, e) in embeds.iter().enumerate() {
+    for (i, e) in embeds.iter().enumerate().filter(|(_, e)| !super::chat::embed_duplicates_spoiler_attachment(message, e)) {
         if let Some(url) = e.url.as_deref() {
             if let Some(first) = out.iter_mut().find(|(_, f, _)| f.url.as_deref() == Some(url)) {
                 if let Some(img) = e.image.as_ref().filter(valid) {
@@ -323,7 +323,7 @@ impl RustCord {
             ui.add_space(if shown == 0 && m.attachments.is_empty() && m.sticker_items.is_empty() && m.poll.is_none() { 2.0 } else { 4.0 });
             shown += 1;
         };
-        for (idx, e, extras) in merged(&m.embeds) {
+        for (idx, e, extras) in merged(&m.embeds, m) {
             if e.kind.as_deref() == Some("poll_result") {
                 continue;
             }
