@@ -129,6 +129,28 @@ mod gif_tests {
     use super::*;
 
     #[test]
+    fn giphy_page_gifv_uses_animated_fallback_not_its_still_gif() {
+        let m: Message = serde_json::from_value(serde_json::json!({
+            "id": "1", "channel_id": "2",
+            "embeds": [{"type": "gifv", "provider": {"name": "GIPHY"},
+                "url": "https://giphy.com/gifs/rah-scaryfaceinc-skeleton-8OgZyXwljMPo1Cl4dg",
+                "thumbnail": {"url": "https://media.giphy.com/media/8OgZyXwljMPo1Cl4dg/giphy_s.gif",
+                    "proxy_url": "https://images-ext-1.discordapp.net/external/fixture/https/media.giphy.com/media/8OgZyXwljMPo1Cl4dg/giphy_s.gif?width=160", "width": 160, "height": 90},
+                "video": {"url": "https://media.giphy.com/media/8OgZyXwljMPo1Cl4dg/giphy.mp4", "width": 160, "height": 90}
+            }]
+        })).unwrap();
+        let e = &m.embeds[0];
+        assert_eq!(Parts::of(e).gif_source(e).as_deref(), Some("https://media.giphy.com/media/8OgZyXwljMPo1Cl4dg/giphy.gif"));
+    }
+
+    #[test]
+    fn giphy_fallback_only_derives_media_for_gif_pages_on_giphy() {
+        for page in ["https://giphy.com.example.invalid/gifs/id", "https://giphy.com/clips/example-abc", "https://giphy.com/gifs/a/b"] {
+            assert!(giphy_page_gif(Some(page)).is_none(), "{page}");
+        }
+    }
+
+    #[test]
     fn gifv_without_video_renders_inline_in_dm_and_guild() {
         for guild in [serde_json::Value::Null, serde_json::json!("9")] {
             let m: Message = serde_json::from_value(serde_json::json!({
@@ -173,6 +195,18 @@ impl<'a> Parts<'a> {
         Self { kind, image, thumbnail, video, poster }
     }
 
+    fn gif_source(&self, e: &Embed) -> Option<std::borrow::Cow<'_, str>> {
+        // GIPHY's giphy_s.gif is a still despite its extension. On builds
+        // without an MP4 decoder, the page's full GIF is the playable copy.
+        let giphy = giphy_page_gif(e.url.as_deref());
+        self.image.into_iter().chain(self.thumbnail).find_map(|m| {
+            let proxy = m.proxy_url.as_deref().filter(|u| !u.is_empty()).unwrap_or(&m.url);
+            let gif = super::gif_source(&m.url, proxy)?;
+            let still = [m.url.as_str(), gif].iter().any(|u| u.split(['?', '#']).next().is_some_and(|p| p.ends_with("/giphy_s.gif")));
+            (!(giphy.is_some() && still)).then_some(std::borrow::Cow::Borrowed(gif))
+        }).or_else(|| giphy.map(std::borrow::Cow::Owned))
+    }
+
     /// Media with nothing to say around it is drawn without a card.
     fn inline(&self, e: &Embed) -> bool {
         if self.kind == "gifv" {
@@ -191,6 +225,19 @@ impl<'a> Parts<'a> {
             (400.0, 300.0)
         }
     }
+}
+
+fn giphy_page_gif(page: Option<&str>) -> Option<String> {
+    let url = reqwest::Url::parse(page?).ok()?;
+    if url.scheme() != "https" || !matches!(url.host_str(), Some("giphy.com" | "www.giphy.com")) {
+        return None;
+    }
+    let slug = url.path().strip_prefix("/gifs/")?.trim_end_matches('/');
+    let id = slug.rsplit('-').next()?;
+    if slug.contains('/') || id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(format!("https://media.giphy.com/media/{id}/giphy.gif"))
 }
 
 /// Is this embed's link inside a `||spoiler||` of the message?
@@ -400,14 +447,12 @@ impl RustCord {
             let Some(media) = parts.thumbnail.or(parts.image).or(parts.video) else { return };
             let (dw, dh) = dims(media, (400.0, 300.0));
             let (w, h) = fit(dw, dh, max_w, max_h);
-            let gif = parts.image.into_iter().chain(parts.thumbnail).find_map(|m| {
-                let proxy = m.proxy_url.as_deref().filter(|u| !u.is_empty()).unwrap_or(&m.url);
-                super::gif_source(&m.url, proxy)
-            });
+            let gif_source = parts.gif_source(e);
+            let gif = gif_source.as_deref();
             let still = parts.thumbnail.or(parts.image).map(|m| {
                 let src = media_sized(ui, m, w, h);
                 if super::gif_source(&m.url, &src).is_some() {
-                    super::expression::gif_poster(ui.ctx(), gif.unwrap_or(&src))
+                    super::expression::gif_poster(ui.ctx(), &src)
                 } else { src }
             }).or_else(|| parts.poster.clone()).unwrap_or_default();
             // GIF embeds are looping MP4 clips: play the decoded frames
@@ -416,7 +461,10 @@ impl RustCord {
             // providers (Tenor, Giphy) also give as the thumbnail is megabytes
             // to fetch and decode, for a picture the clip replaces a moment
             // later. It plays only if the clip can't.
-            let video = e.video_url();
+            let video = e.video_url().filter(|v| {
+                // Don't try a known unsupported MP4 before a playable fallback.
+                cfg!(windows) || gif.is_none() || !v.split(['?', '#']).next().is_some_and(|p| p.ends_with(".mp4"))
+            });
             let r = self.chat_gif(ui, vec2(w, h), 8.0, video.as_deref(), gif, &still);
             let link = e.url.as_deref().filter(|url| !url.is_empty()).unwrap_or(&media.url);
             super::note_media(ui, &r, gif.or(video.as_deref()).unwrap_or(&still), link);
