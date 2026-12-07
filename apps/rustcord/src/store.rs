@@ -1694,10 +1694,20 @@ impl Store {
         // our account-wide presence comes from the session snapshot, not from
         // the per-guild/friend presence updates that may hide activities.
         if let Some(me) = self.me_id() {
-            if let Some(session) = all {
+            if let Some(primary) = all {
+                // The aggregate session may omit activities visible on individual
+                // sessions. Prefer its copy when both describe the same activity.
+                let mut activities = Vec::new();
+                for session in std::iter::once(primary).chain(list.iter().filter(|s| !std::ptr::eq(*s, primary))) {
+                    for activity in parse_activities(&session["activities"]) {
+                        if !activities.contains(&activity) {
+                            activities.push(activity);
+                        }
+                    }
+                }
                 self.presences.insert(
                     me,
-                    Presence { status: self.my_status.clone(), activities: parse_activities(&session["activities"]), client_status: Default::default() },
+                    Presence { status: self.my_status.clone(), activities, client_status: Default::default() },
                 );
             } else {
                 self.presences.remove(&me);
@@ -1918,6 +1928,29 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn own_spotify_is_merged_from_other_sessions() {
+        let mut store = Store::default();
+        let track = json!({"type":2,"name":"Spotify","sync_id":"synthetic-track"});
+        for chosen in ["all", "first"] {
+            let sessions = json!([
+                {"session_id":chosen,"status":"idle","activities":[]},
+                {"session_id":"other","status":"online","activities":[track]},
+                {"session_id":"duplicate","status":"online","activities":[track]}
+            ]);
+            store.load_ready(&json!({"user":{"id":"1","username":"me"},"sessions":sessions}));
+            assert_eq!(store.my_status, "idle");
+            assert_eq!(store.presences[&Id(1)].activities.len(), 1);
+            assert_eq!(store.presences[&Id(1)].activities[0].name, "Spotify");
+            store.sessions_replace(&json!([{"session_id":chosen,"status":"online","activities":[]}]));
+            assert!(store.presences[&Id(1)].activities.is_empty());
+            store.sessions_replace(&sessions);
+            assert_eq!(store.presences[&Id(1)].activities.len(), 1);
+            store.sessions_replace(&json!([]));
+            assert!(!store.presences.contains_key(&Id(1)));
+        }
+    }
 
     #[test]
     fn own_spotify_is_loaded_from_ready_sessions() {
