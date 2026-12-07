@@ -755,57 +755,6 @@ struct DemoState {
     pins: std::sync::Mutex<std::collections::HashMap<u64, Vec<Value>>>,
 }
 
-fn demo_edit(
-    state: &DemoState, em: &Emitter, ids: &IdGen, channel: Id, id: Id,
-    content: Option<String>, edit: Option<discord::http::AttachmentEdit>,
-) -> Result<(), String> {
-    let mut message = state.get(id).ok_or("The demo message is no longer available.")?;
-    let mut update = json!({
-        "id": id, "channel_id": channel, "guild_id": guild_of(channel.0).map(|g| g.to_string()),
-        "edited_timestamp": iso(now_ms()),
-    });
-    if let Some(text) = content { update["content"] = json!(text); }
-    if let Some(edit) = edit {
-        let current: Vec<discord::model::Attachment> = serde_json::from_value(message.get("attachments").cloned().unwrap_or(json!([])))
-            .map_err(|e| e.to_string())?;
-        let (retained, replace) = edit.plan(&current).map_err(|e| e.to_string())?;
-        let mut attachments = Vec::new();
-        for entry in retained {
-            let id = Id::from_value(&entry["id"]).unwrap_or_default();
-            let original = current.iter().find(|a| a.id == id).ok_or("Could not find demo attachment.")?;
-            let mut value = serde_json::to_value(original).map_err(|e| e.to_string())?;
-            if let Some(flags) = entry.get("flags") { value["flags"] = flags.clone(); }
-            attachments.push(value);
-        }
-        let mut files = edit.uploads.iter().map(|u| Ok((u.filename.clone(), u.read_all().map_err(|e| format!("Couldn't read {}: {e}", u.filename))?.to_vec(), None)))
-            .collect::<Result<Vec<_>, String>>()?;
-        for (original, name) in replace {
-            let bytes = state.files.lock().ok().and_then(|f| f.get(&original.url).cloned())
-                .ok_or("Only locally uploaded spoiler images can be re-uploaded in the offline demo.")?;
-            files.push((name, bytes, original.description.clone()));
-        }
-        for (filename, bytes, description) in files {
-            let attachment_id = ids.next();
-            let uri = format!("bytes://demo-upload/{attachment_id}/{filename}");
-            let dims = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok());
-            attachments.push(json!({
-                "id": attachment_id.to_string(), "filename": filename, "size": bytes.len(), "url": uri, "proxy_url": uri,
-                "content_type": dims.map(|_| "image/png"), "width": dims.map(|d| d.0), "height": dims.map(|d| d.1),
-                "description": description,
-            }));
-            if let Some(ctx) = em.ctx() { ctx.include_bytes(uri.clone(), bytes.clone()); }
-            if let Ok(mut f) = state.files.lock() { f.insert(uri, bytes); }
-        }
-        update["attachments"] = json!(attachments);
-    }
-    for key in ["content", "attachments", "edited_timestamp"] {
-        if let Some(value) = update.get(key) { message[key] = value.clone(); }
-    }
-    state.remember(&message);
-    dispatch(em, "MESSAGE_UPDATE", update);
-    Ok(())
-}
-
 impl DemoState {
     fn remember(&self, v: &Value) {
         if let Some(id) = Id::from_value(&v["id"]) {
@@ -1013,10 +962,11 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                     }
                 });
             }
-            Command::Edit { channel, id, content, attachments } => {
-                let result = demo_edit(&state, &em, &ids, channel, id, content, attachments);
-                em.emit(Event::MessageEdit { channel, id, result });
-            }
+            Command::Edit { channel, id, content } => dispatch(&em, "MESSAGE_UPDATE", json!({
+                "id": id.to_string(), "channel_id": channel.to_string(),
+                "guild_id": guild_of(channel.0).map(|g| g.to_string()),
+                "content": content, "edited_timestamp": iso(now_ms()),
+            })),
             Command::Delete { channel, id } => dispatch(&em, "MESSAGE_DELETE", json!({
                 "id": id.to_string(), "channel_id": channel.to_string(),
             })),

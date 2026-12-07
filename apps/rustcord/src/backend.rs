@@ -33,7 +33,7 @@ pub enum Command {
     EndSession { token: String, done: Option<std::sync::mpsc::Sender<()>> },
     FetchMessages { channel: Id, before: Option<Id> },
     Send(OutgoingMessage),
-    Edit { channel: Id, id: Id, content: Option<String>, attachments: Option<discord::http::AttachmentEdit> },
+    Edit { channel: Id, id: Id, content: String },
     Delete { channel: Id, id: Id },
     Typing(Id),
     React { channel: Id, msg: Id, emoji: ReactionEmoji, add: bool },
@@ -189,7 +189,6 @@ pub enum Event {
     Gateway(GatewayEvent),
     Messages { channel: Id, before: Option<Id>, result: Result<Vec<Message>, String> },
     SendFailed { channel: Id, nonce: String, error: String },
-    MessageEdit { channel: Id, id: Id, result: Result<(), String> },
     /// Discord wants a captcha solved before it takes this friend request.
     FriendCaptcha { user: Id, challenge: crate::captcha_view::Challenge, stranger: bool },
     /// Accepting this person's friend request needs confirming: you share
@@ -1633,11 +1632,12 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             Command::Send(msg) => {
                 let _ = send_queue.send(SendJob { http: http.clone(), em: em.clone(), kind: SendKind::Message(msg) });
             }
-            Command::Edit { channel, id, content, attachments } => {
+            Command::Edit { channel, id, content } => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
-                    let result = http.edit_message(channel, id, content.as_deref(), attachments).await.map(|_| ()).map_err(|e| format!("{e:#}"));
-                    em.emit(Event::MessageEdit { channel, id, result });
+                    if let Err(e) = http.edit_message(channel, id, &content).await {
+                        em.emit(Event::Error(format!("Couldn't edit message: {e:#}")));
+                    }
                 });
             }
             Command::Delete { channel, id } => {

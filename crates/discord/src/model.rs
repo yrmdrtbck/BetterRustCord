@@ -1278,7 +1278,6 @@ pub struct Attachment {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub size: u64,
-    pub flags: u64,
     /// Discord's tiny blurred preview of the picture (a base64 ThumbHash), shown while
     /// the real one loads.
     pub placeholder: Option<String>,
@@ -1288,13 +1287,6 @@ pub struct Attachment {
 }
 
 impl Attachment {
-    pub const SPOILER_FLAG: u64 = 1 << 3;
-    pub const SPOILER_PREFIX: &str = "SPOILER_";
-
-    pub fn is_spoiler(&self) -> bool {
-        self.flags & Self::SPOILER_FLAG != 0 || self.filename.starts_with(Self::SPOILER_PREFIX)
-    }
-
     pub fn is_image(&self) -> bool {
         match &self.content_type {
             Some(ct) => ct.starts_with("image/"),
