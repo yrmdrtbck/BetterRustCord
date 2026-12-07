@@ -86,6 +86,8 @@ pub struct EditState {
     pub original: Vec<Attachment>,
     pub removed: HashSet<Id>,
     pub spoilers: HashMap<Id, bool>,
+    /// Preview-only reveals for attachments that entered the editor covered.
+    pub preview_revealed: HashSet<Id>,
     pub uploads: Vec<crate::features::PendingUpload>,
     pub sending: bool,
     other_payload: bool,
@@ -96,7 +98,7 @@ impl EditState {
         Self {
             channel: m.channel_id, msg: m.id, text: m.content.clone(), original_text: m.content.clone(), focus: true,
             original: m.attachments.clone(), removed: HashSet::new(), spoilers: HashMap::new(),
-            uploads: Vec::new(), sending: false,
+            preview_revealed: HashSet::new(), uploads: Vec::new(), sending: false,
             other_payload: !m.sticker_items.is_empty() || !m.components.is_empty(),
         }
     }

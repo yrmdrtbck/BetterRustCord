@@ -743,6 +743,65 @@ fn upload_tile(ui: &mut Ui, t: &crate::style::Theme, u: &mut crate::features::Pe
     resp.on_hover_text("Remove attachment").clicked()
 }
 
+fn edit_preview_rect(ui: &mut Ui, t: &crate::style::Theme, size: egui::Vec2) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, 8.0, t.bg_secondary);
+    rect
+}
+
+fn paint_edit_preview(ui: &Ui, rect: Rect, image: egui::Image<'_>) {
+    if let Ok(egui::load::TexturePoll::Ready { texture }) = image.load_for_size(ui.ctx(), rect.size()) {
+        let (w, h) = fit(texture.size.x, texture.size.y, rect.width(), rect.height());
+        image.rounding(8.0).paint_at(ui, Rect::from_center_size(rect.center(), vec2(w, h)));
+    }
+}
+
+fn edit_preview_control(ui: &mut Ui, preview: Rect, index: usize, label: &str, glyph: Option<&str>, marked: bool) -> Response {
+    let side = ((preview.width() - 16.0) / 2.0).clamp(1.0, 28.0);
+    let rect = Rect::from_min_size(preview.right_top() + vec2(-6.0 - side - index as f32 * (side + 4.0), 6.0), vec2(side, side));
+    let response = ui.interact(rect, ui.id().with(("preview-control", index)), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
+    let active = response.hovered() || response.has_focus();
+    let bg = if marked && active { Color32::from_rgb(74, 81, 192) }
+        else if marked { Color32::from_rgb(58, 65, 158) }
+        else { Color32::from_black_alpha(if active { 235 } else { 190 }) };
+    ui.painter().rect(rect, 6.0, bg, Stroke::new(1.0_f32, Color32::from_white_alpha(if response.has_focus() { 230 } else { 48 })));
+    let ink = if ui.is_enabled() { Color32::WHITE } else { Color32::from_gray(150) };
+    if let Some(glyph) = glyph {
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, icon_font(side.min(16.0)), ink);
+    } else {
+        // The bundled Discord icon font has eye-off, but not the corresponding open eye.
+        let c = rect.center();
+        let s = side.min(28.0) / 28.0;
+        let points = [(-8., 0.), (-5.5, -2.8), (-2.5, -4.5), (0., -5.), (2.5, -4.5),
+            (5.5, -2.8), (8., 0.), (5.5, 2.8), (2.5, 4.5), (0., 5.), (-2.5, 4.5), (-5.5, 2.8)];
+        ui.painter().add(Shape::closed_line(points.into_iter().map(|(x, y)| c + vec2(x, y) * s).collect(), Stroke::new(1.5 * s, ink)));
+        ui.painter().circle_filled(c, 2.15 * s, ink);
+    }
+    response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label)
+}
+
+fn edit_spoiler_control(ui: &mut Ui, rect: Rect, marked: bool, legacy: bool) -> bool {
+    let label = if marked { "Remove spoiler mark" } else { "Mark as spoiler" };
+    let response = edit_preview_control(ui, rect, 1, label, marked.then_some(icon::EYE_SLASH), marked);
+    let response = if marked && legacy {
+        response.on_hover_text("Unmarking this legacy spoiler re-uploads the image with a new link.")
+    } else { response };
+    response.clicked()
+}
+
+fn edit_file_row(ui: &mut Ui, t: &crate::style::Theme, name: &str, removed: bool, can_restore: bool) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        if removed {
+            ui.label(RichText::new(name).strikethrough().color(t.text_muted));
+            ui.add_enabled(can_restore, Button::new("Undo removal")).clicked()
+        } else {
+            ui.label(name);
+            ui.small_button("Remove").clicked()
+        }
+    }).inner
+}
+
 impl RustCord {
     pub fn chat_ui(&mut self, ui: &mut Ui) {
         // A thread RustCord had to fetch before opening it.
@@ -3090,45 +3149,81 @@ impl RustCord {
         use discord::http::MAX_MESSAGE_ATTACHMENTS;
         let t = &self.theme;
         ui.add_enabled_ui(!es.sending, |ui| {
-            let mut toggle_removed = None;
-            let mut toggle_spoiler = None;
             for a in &es.original {
                 let removed = es.removed.contains(&a.id);
-                let name = if a.is_image() { a.filename.trim_start_matches(Attachment::SPOILER_PREFIX) } else { &a.filename };
-                ui.push_id(a.id.0, |ui| ui.horizontal_wrapped(|ui| {
+                let can_restore = es.file_count() < MAX_MESSAGE_ATTACHMENTS;
+                ui.push_id(a.id.0, |ui| {
+                    if !a.is_image() {
+                        if edit_file_row(ui, t, &a.filename, removed, can_restore) {
+                            if removed { es.removed.remove(&a.id); } else { es.removed.insert(a.id); }
+                        }
+                        return;
+                    }
+                    let name = a.filename.trim_start_matches(Attachment::SPOILER_PREFIX);
+                    let original = a.is_spoiler();
+                    let marked = es.spoilers.get(&a.id).copied().unwrap_or(original);
+                    // The initial cover follows the original message, not the staged mark.
+                    let covered = attachment_hidden(&self.revealed_attachments, es.msg, a)
+                        && !es.preview_revealed.contains(&a.id);
+                    let max_w = ui.available_width().clamp(1.0, 550.0);
+                    let (w, h) = fit(a.width.unwrap_or(550) as f32, a.height.unwrap_or(350) as f32, max_w, 350.0);
+                    let rect = edit_preview_rect(ui, t, vec2(w.max(124.0).min(max_w), h.max(76.0)));
                     if removed {
-                        ui.label(RichText::new(name).strikethrough().color(t.text_muted));
-                        if ui.add_enabled(es.file_count() < MAX_MESSAGE_ATTACHMENTS, Button::new("Undo removal")).clicked() {
-                            toggle_removed = Some(a.id);
+                        ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Marked for removal", FontId::proportional(12.0), t.text_muted);
+                    } else if covered {
+                        let area = Rect::from_min_max(pos2(rect.left(), rect.top() + 34.0), rect.max);
+                        let reveal = ui.put(area, Button::new("Reveal preview").frame(false));
+                        if reveal.on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Reveal only in this editor; does not change the spoiler mark").clicked()
+                        {
+                            es.preview_revealed.insert(a.id);
                         }
                     } else {
-                        ui.label(name);
-                        if a.is_image() {
-                            let original = a.is_spoiler();
-                            let mut value = es.spoilers.get(&a.id).copied().unwrap_or(original);
-                            let checkbox = ui.checkbox(&mut value, "Spoiler");
-                            let checkbox = if a.filename.starts_with(Attachment::SPOILER_PREFIX) {
-                                checkbox.on_hover_text("Unmarking this legacy spoiler re-uploads the image with a new link.")
-                            } else { checkbox };
-                            if checkbox.changed() { toggle_spoiler = Some((a.id, value, original)); }
-                        }
-                        if ui.small_button("Remove").clicked() { toggle_removed = Some(a.id); }
+                        let base = if a.proxy_url.is_empty() { &a.url } else { &a.proxy_url };
+                        let url = if base.starts_with("bytes://") {
+                            base.clone()
+                        } else if a.content_type.as_deref() == Some("image/gif") || a.filename.to_ascii_lowercase().ends_with(".gif") {
+                            super::anim(&a.url)
+                        } else {
+                            let sep = if base.contains('?') { '&' } else { '?' };
+                            format!("{base}{sep}width={}&height={}", w as u32, h as u32)
+                        };
+                        paint_edit_preview(ui, rect, egui::Image::new(url));
                     }
-                }));
-            }
-            if let Some(id) = toggle_removed {
-                if !es.removed.remove(&id) { es.removed.insert(id); }
-            }
-            if let Some((id, value, original)) = toggle_spoiler {
-                if value == original { es.spoilers.remove(&id); } else { es.spoilers.insert(id, value); }
+                    if !removed && edit_spoiler_control(ui, rect, marked, a.filename.starts_with(Attachment::SPOILER_PREFIX)) {
+                        if marked == original { es.spoilers.insert(a.id, !marked); } else { es.spoilers.remove(&a.id); }
+                    }
+                    let label = if removed { "Undo attachment removal" } else { "Remove attachment" };
+                    let control = if removed { "\u{E7A7}" } else { icon::DELETE };
+                    if ui.add_enabled_ui(!removed || can_restore, |ui| {
+                        edit_preview_control(ui, rect, 0, label, Some(control), false).clicked()
+                    }).inner {
+                        if removed { es.removed.remove(&a.id); } else { es.removed.insert(a.id); }
+                    }
+                    ui.label(RichText::new(name).small().color(t.text_muted)).on_hover_text(name);
+                });
             }
             let mut remove = None;
             for (i, upload) in es.uploads.iter_mut().enumerate() {
-                ui.push_id(("new", i), |ui| ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("{} (new)", upload.name));
-                    if upload.is_image { ui.checkbox(&mut upload.spoiler, "Spoiler"); }
-                    if ui.small_button("Remove").clicked() { remove = Some(i); }
-                }));
+                ui.push_id(("new", i), |ui| {
+                    let name = format!("{} (new)", upload.name);
+                    if !upload.is_image {
+                        if edit_file_row(ui, t, &name, false, false) { remove = Some(i); }
+                        return;
+                    }
+                    let rect = edit_preview_rect(ui, t, vec2(ui.available_width().clamp(1.0, 220.0), 144.0));
+                    use discord::model::UploadData;
+                    let image = match &upload.data {
+                        UploadData::Memory(bytes) => egui::Image::from_bytes(upload.uri.clone(), egui::load::Bytes::Shared(bytes.clone())),
+                        UploadData::Disk(path) => egui::Image::new(format!("file://{}", path.display())),
+                    };
+                    paint_edit_preview(ui, rect, image);
+                    if edit_spoiler_control(ui, rect, upload.spoiler, false) { upload.spoiler = !upload.spoiler; }
+                    if edit_preview_control(ui, rect, 0, "Remove attachment", Some(icon::DELETE), false).clicked() {
+                        remove = Some(i);
+                    }
+                    ui.label(RichText::new(&name).small().color(t.text_muted)).on_hover_text(name);
+                });
             }
             if let Some(i) = remove { es.uploads.remove(i); }
             if ui.add_enabled(es.file_count() < MAX_MESSAGE_ATTACHMENTS, Button::new("Add files…")).clicked() {
