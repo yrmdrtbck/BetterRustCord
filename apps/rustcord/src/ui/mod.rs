@@ -743,6 +743,12 @@ pub fn time_fmt() -> &'static str {
     }
 }
 
+/// Prefer the proxied GIF, but not a static proxy for an animated original.
+pub(super) fn gif_source<'a>(original: &'a str, proxy: &'a str) -> Option<&'a str> {
+    let gif = |url: &str| url.split(['?', '#']).next().is_some_and(|p| p.to_ascii_lowercase().ends_with(".gif"));
+    if gif(proxy) { Some(proxy) } else if gif(original) { Some(original) } else { None }
+}
+
 /// URI to draw a GIF with: the frame the shared player (`video`) is on while
 /// animations play, its first frame while they don't or until it's decoded.
 /// Anything that isn't a GIF comes back as it is. (A GIF's bare address
@@ -993,19 +999,6 @@ pub fn emoji_image(id: Option<discord::model::Id>, name: Option<&str>, animated:
 pub fn emoji_img(id: discord::model::Id, animated: bool, size: u32) -> String {
     let animated = animated && ANIMATE_EMOJI.load(std::sync::atomic::Ordering::Relaxed);
     anim(&discord::model::emoji_url(id, animated, size))
-}
-
-/// An image that should play if it's a GIF: shows `still` until (or unless)
-/// the animated version loads.
-pub fn animated_or_still(ui: &Ui, animated: Option<&str>, still: &str, size: egui::Vec2) -> String {
-    if let Some(a) = animated {
-        let uri = anim(a);
-        match egui::Image::new(uri.clone()).load_for_size(ui.ctx(), size) {
-            Ok(egui::load::TexturePoll::Ready { .. }) => return uri,
-            Ok(egui::load::TexturePoll::Pending { .. }) | Err(_) => {}
-        }
-    }
-    still.to_string()
 }
 
 /// Paint a single line of text with its emoji as Twemoji images (like

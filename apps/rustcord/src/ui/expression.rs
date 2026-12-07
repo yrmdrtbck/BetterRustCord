@@ -564,6 +564,11 @@ fn poster(src: &str) -> String {
     format!("{src}{POSTER}")
 }
 
+pub(super) fn gif_poster(ctx: &egui::Context, src: &str) -> String {
+    install_posters(ctx);
+    poster(src)
+}
+
 enum Still {
     Pending,
     Ready(Arc<ColorImage>),

@@ -2317,17 +2317,20 @@ impl RustCord {
                 let (w, h) = fit(a.width.unwrap_or(550) as f32, a.height.unwrap_or(350) as f32, max_w, 350.0);
                 let base = if a.proxy_url.is_empty() { &a.url } else { &a.proxy_url };
                 let is_gif = a.content_type.as_deref() == Some("image/gif") || a.filename.to_ascii_lowercase().ends_with(".gif");
-                let url = if base.starts_with("bytes://") {
+                let url = if is_gif || base.starts_with("bytes://") {
                     base.clone()
-                } else if is_gif {
-                    // The original file, so it plays.
-                    super::anim(&a.url)
                 } else {
                     // Ask Discord's media proxy for a right-sized copy.
                     let sep = if base.contains('?') { '&' } else { '?' };
                     format!("{base}{sep}width={}&height={}", w as u32, h as u32)
                 };
-                let r = super::media_image(ui, url, vec2(w, h), 8.0, a.placeholder.as_deref());
+                let r = if is_gif {
+                    let src = if base.starts_with("bytes://") { base } else { &a.url };
+                    let still = super::expression::gif_poster(ui.ctx(), src);
+                    self.chat_gif(ui, vec2(w, h), 8.0, None, Some(src), &still)
+                } else {
+                    super::media_image(ui, url, vec2(w, h), 8.0, a.placeholder.as_deref())
+                };
                 super::note_media(ui, &r, if base.starts_with("bytes://") { base } else { &a.url }, &a.url);
                 // Discord's "ALT" tag: the picture's description on hover.
                 if let Some(alt) = a.description.as_deref().filter(|d| !d.is_empty() && super::IMAGE_ALT.load(std::sync::atomic::Ordering::Relaxed)) {

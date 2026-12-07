@@ -124,6 +124,25 @@ struct Parts<'a> {
     poster: Option<String>,
 }
 
+#[cfg(test)]
+mod gif_tests {
+    use super::*;
+
+    #[test]
+    fn gifv_without_video_renders_inline_in_dm_and_guild() {
+        for guild in [serde_json::Value::Null, serde_json::json!("9")] {
+            let m: Message = serde_json::from_value(serde_json::json!({
+                "id": "1", "channel_id": "2", "guild_id": guild,
+                "embeds": [{"type": "gifv", "thumbnail": {
+                    "url": "https://example.invalid/loop.gif", "width": 160, "height": 90
+                }}]
+            })).unwrap();
+            let e = &m.embeds[0];
+            assert!(Parts::of(e).inline(e), "GIF thumbnails without a video are inline GIFs");
+        }
+    }
+}
+
 impl<'a> Parts<'a> {
     fn of(e: &'a Embed) -> Self {
         let kind = e.kind.as_deref().unwrap_or("rich");
@@ -156,7 +175,10 @@ impl<'a> Parts<'a> {
 
     /// Media with nothing to say around it is drawn without a card.
     fn inline(&self, e: &Embed) -> bool {
-        (self.image.is_some() || self.video.is_some()) && (self.kind == "gifv" || self.kind != "rich" && e.author.is_none() && e.title.is_none())
+        if self.kind == "gifv" {
+            return self.image.or(self.thumbnail).or(self.video).is_some();
+        }
+        (self.image.is_some() || self.video.is_some()) && self.kind != "rich" && e.author.is_none() && e.title.is_none()
     }
 
     /// Largest media box: 400 × 300, taller for TikTok and upright YouTube.
@@ -368,9 +390,6 @@ impl RustCord {
             let (w, h) = fit(dw, dh, max_w, max_h);
             let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
             ui.painter().rect_filled(rect, 8.0, spoiler_colors(&self.theme).0);
-            if let Some(still) = parts.poster.clone().or_else(|| parts.image.map(media_url)).filter(|u| u.contains("discordapp.")) {
-                egui::Image::new(blurred(&still)).rounding(8.0).paint_at(ui, rect);
-            }
             spoiler_tag(ui, rect, resp.hovered());
             if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 actions.push(UiAction::Reveal(m.id, SPOILER_KEY + idx));
@@ -378,10 +397,19 @@ impl RustCord {
             return;
         }
         if parts.kind == "gifv" {
-            let Some(media) = e.thumbnail.as_ref().or(e.image.as_ref()).or(e.video.as_ref()) else { return };
+            let Some(media) = parts.thumbnail.or(parts.image).or(parts.video) else { return };
             let (dw, dh) = dims(media, (400.0, 300.0));
             let (w, h) = fit(dw, dh, max_w, max_h);
-            let still = media_sized(ui, media, w, h);
+            let gif = parts.image.into_iter().chain(parts.thumbnail).find_map(|m| {
+                let proxy = m.proxy_url.as_deref().filter(|u| !u.is_empty()).unwrap_or(&m.url);
+                super::gif_source(&m.url, proxy)
+            });
+            let still = parts.thumbnail.or(parts.image).map(|m| {
+                let src = media_sized(ui, m, w, h);
+                if super::gif_source(&m.url, &src).is_some() {
+                    super::expression::gif_poster(ui.ctx(), gif.unwrap_or(&src))
+                } else { src }
+            }).or_else(|| parts.poster.clone()).unwrap_or_default();
             // GIF embeds are looping MP4 clips: play the decoded frames
             // (still thumbnail until they're ready). Real GIFs play as GIFs.
             // While the clip loads, only the still shows: the GIF file some
@@ -389,14 +417,10 @@ impl RustCord {
             // to fetch and decode, for a picture the clip replaces a moment
             // later. It plays only if the clip can't.
             let video = e.video_url();
-            let url = match video.as_deref() {
-                Some(v) if !crate::video::failed(v) => crate::video::current_frame(ui.ctx(), v, super::animating()).unwrap_or_else(|| still.clone()),
-                _ => super::animated_or_still(ui, e.gif_url().as_deref(), &still, vec2(w, h)),
-            };
-            let r = ui.add(egui::Image::new(url).fit_to_exact_size(vec2(w, h)).rounding(8.0).sense(Sense::click()));
-            super::note_media(ui, &r, &e.gif_url().unwrap_or_else(|| still.clone()), e.url.as_deref().unwrap_or(&media.url));
+            let r = self.chat_gif(ui, vec2(w, h), 8.0, video.as_deref(), gif, &still);
+            super::note_media(ui, &r, gif.or(video.as_deref()).unwrap_or(&still), e.url.as_deref().unwrap_or(&media.url));
             if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                let image = e.gif_url().unwrap_or_else(|| still.clone());
+                let image = gif.map(str::to_owned).unwrap_or(still);
                 let link = e.url.clone().unwrap_or_else(|| media.url.clone());
                 actions.push(UiAction::View(crate::features::MediaView { image, video, link, size: Some((dw, dh)) }));
             }
@@ -409,13 +433,30 @@ impl RustCord {
         }
     }
 
+    /// Chat GIFs share the same playback policy in private and guild channels.
+    pub(super) fn chat_gif(&self, ui: &mut Ui, size: egui::Vec2, rounding: f32, video: Option<&str>, gif: Option<&str>, still: &str) -> egui::Response {
+        let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+        if ui.is_rect_visible(rect) {
+            let play = super::animating() && (self.discord_setting("gif_auto_play", true) || ui.rect_contains_pointer(rect));
+            let src = video.filter(|v| !crate::video::failed(v)).or(gif);
+            let frame = src.and_then(|src| crate::video::current_frame(ui.ctx(), src, play));
+            egui::Image::new(frame.as_deref().unwrap_or(still)).rounding(rounding).paint_at(ui, rect);
+        }
+        r
+    }
+
     /// One picture, fitted; a click opens the viewer.
     fn embed_image(&self, ui: &mut Ui, img: &EmbedMedia, max_w: f32, max_h: f32, rounding: f32, actions: &mut Vec<UiAction>) {
         let (dw, dh) = dims(img, (400.0, 300.0));
         let (w, h) = fit(dw, dh, max_w.min(ui.available_width()), max_h);
         let url = media_url(img);
         let shown = media_sized(ui, img, w, h);
-        let r = super::media_image(ui, super::anim(&shown), vec2(w, h), rounding, img.placeholder.as_deref());
+        let r = if let Some(gif) = super::gif_source(&img.url, &url) {
+            let still = super::expression::gif_poster(ui.ctx(), gif);
+            self.chat_gif(ui, vec2(w, h), rounding, None, Some(gif), &still)
+        } else {
+            super::media_image(ui, super::anim(&shown), vec2(w, h), rounding, img.placeholder.as_deref())
+        };
         super::note_media(ui, &r, &url, &img.url);
         if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             actions.push(UiAction::View(crate::features::MediaView { image: url, video: None, link: img.url.clone(), size: Some((dw, dh)) }));
