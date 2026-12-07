@@ -632,46 +632,18 @@ async fn send_message(http: &Http, msg: OutgoingMessage, em: &Emitter) {
     }
 }
 
-// Synchronize status corrections with local activity publications, so neither
-// can overwrite the other with an older status or activity snapshot.
-#[derive(Default)]
-struct LocalPresence {
-    base: Option<serde_json::Value>,
-    spotify: Option<serde_json::Value>,
-    share_spotify: bool,
-    rpc: Vec<serde_json::Value>,
-}
-
-type PresenceSlot = std::sync::Arc<std::sync::Mutex<LocalPresence>>;
-
-impl LocalPresence {
-    fn publish(&self, gateway: &UnboundedSender<GatewayCommand>) {
-        let Some(base) = &self.base else { return };
-        let mut extra = self.rpc.clone();
-        if self.share_spotify {
-            extra.extend(self.spotify.clone());
-        }
-        let _ = gateway.send(gateway::presence_update(crate::rpc::compose(base, &extra)));
-    }
-}
-
 /// READY carries the account settings (your folders and theme, and the status
 /// you have now, which another device may have changed since last time): hand
 /// them to the app, and correct the presence the session was started with.
 /// Should a READY come without them, they are read from the API instead.
-fn settings_from_ready(ready: &serde_json::Value, sent: &serde_json::Value, gateway: &UnboundedSender<GatewayCommand>, http: &Http, em: &Emitter, presence: &PresenceSlot) {
+fn settings_from_ready(ready: &serde_json::Value, sent: &serde_json::Value, gateway: &UnboundedSender<GatewayCommand>, http: &Http, em: &Emitter) {
     let (sent, gateway, em) = (sent.clone(), gateway.clone(), em.clone());
-    let presence = presence.clone();
     let apply = move |s: discord::settings_proto::UserSettings| {
         let fresh = gateway::presence_payload(&s.status, s.custom_status.as_ref());
-        if let Ok(mut local) = presence.lock() {
-            let needs_update = fresh != sent;
-            presence_cache::save(&fresh);
-            local.base = Some(fresh);
-            if needs_update {
-                local.publish(&gateway);
-            }
+        if fresh != sent {
+            let _ = gateway.send(gateway::presence_update(fresh.clone()));
         }
+        presence_cache::save(&fresh);
         em.emit(Event::Settings(s));
     };
     match ready["user_settings_proto"].as_str().and_then(|b| discord::settings_proto::decode(b).ok()) {
@@ -684,45 +656,6 @@ fn settings_from_ready(ready: &serde_json::Value, sent: &serde_json::Value, gate
                     Err(e) => log::warn!("settings: couldn't read account settings: {e}"),
                 }
             });
-        }
-    }
-}
-
-#[cfg(test)]
-mod ready_presence_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn ready_status_correction_preserves_only_shareable_local_activities() {
-        let sent = gateway::presence_payload("online", None);
-        let playback = json!({"is_playing":true,"currently_playing_type":"track","item":{"id":"local","name":"Synthetic track","duration_ms":10000}});
-        let track = crate::rpc::spotify_activity(&playback, 1, 20000).unwrap();
-        let next = crate::rpc::spotify_activity(&playback, 1, 20100).unwrap();
-        assert!(crate::rpc::spotify_same(Some(&track), Some(&next)));
-        let (g, mut queued) = unbounded_channel();
-        let (tx, _rx) = std::sync::mpsc::channel();
-        let em = Emitter { tx, ctx: Default::default(), session: None };
-        let http = Http::new(None);
-        let presence = PresenceSlot::new(std::sync::Mutex::new(LocalPresence {
-            base: Some(sent.clone()), spotify: Some(track.clone()), share_spotify: true, ..Default::default()
-        }));
-        presence.lock().unwrap().publish(&g);
-        let GatewayCommand::Send(first) = queued.try_recv().unwrap() else { panic!("expected send") };
-        assert_eq!(first["d"]["activities"], json!([track]));
-        for (status, share, expected) in [("idle", true, json!([track])), ("invisible", true, json!([])), ("idle", false, json!([]))] {
-            let ready = json!({
-                "user_settings_proto": discord::settings_proto::encode_status_patch(&Default::default(), status, None).unwrap(),
-                "sessions": [{"activities": [{"name": "Spotify", "type": 2, "sync_id": "remote"}]}]
-            });
-            let presence = PresenceSlot::new(std::sync::Mutex::new(LocalPresence {
-                base: Some(sent.clone()), spotify: Some(track.clone()), share_spotify: share, ..Default::default()
-            }));
-            settings_from_ready(&ready, &sent, &g, &http, &em, &presence);
-            let GatewayCommand::Send(update) = queued.try_recv().unwrap() else { panic!("expected send") };
-            assert_eq!(update["op"], 3);
-            assert_eq!(update["d"]["status"], status);
-            assert_eq!(update["d"]["activities"], expected);
         }
     }
 }
@@ -825,12 +758,13 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
     // they go into your presence (with a generation so a slow lookup can't
     // overwrite a newer update).
     let rpc_user: crate::rpc::SharedUser = std::sync::Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
+    let rpc_extra: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
     // "Listening to Spotify" (beside the games' activities), the token it is read with
     // (None: Spotify isn't connected or doesn't show as status; looked up again later)
     // and whether a look is under way.
-    let mut local_presence = PresenceSlot::default();
-    let mut spotify_token: std::sync::Arc<std::sync::Mutex<Option<(Option<String>, std::time::Instant)>>> = Default::default();
-    let mut spotify_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spotify_now: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>> = Default::default();
+    let spotify_token: std::sync::Arc<std::sync::Mutex<Option<(Option<String>, std::time::Instant)>>> = Default::default();
+    let spotify_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let rpc_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let rpc_names: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> = Default::default();
     let rpc_assets: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> = Default::default();
@@ -867,9 +801,6 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 }
                 em = base.for_session(session);
                 presence_cache::set_account(account);
-                local_presence = PresenceSlot::default();
-                spotify_token = Default::default();
-                spotify_busy = Default::default();
                 http = Http::new(Some(token.clone()));
                 // Show the account as it was last time while the gateway
                 // connects (READY for a big account takes a few seconds).
@@ -903,7 +834,6 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 }
                 let (gtx, grx) = unbounded_channel();
                 let (em2, http2, gtx2) = (em.clone(), http.clone(), gtx.clone());
-                let presence_slot = local_presence.clone();
                 tokio::spawn(async move {
                     // Connect with the status you had last time (cached); the
                     // settings themselves come with READY. Without a cache
@@ -930,9 +860,6 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     };
                     log::info!("gateway: connecting");
                     let sent = presence.clone();
-                    if let Ok(mut local) = presence_slot.lock() {
-                        local.base.get_or_insert_with(|| sent.clone());
-                    }
                     let emit = move |e: GatewayEvent| {
                         // Discord retires the old login as it hands over the new
                         // one: every request from here on sends the new one, not
@@ -942,11 +869,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                         }
                         if let GatewayEvent::Dispatch { name, data } = &e {
                             if name == "READY" {
-                                // Do not republish a track cached before reconnecting.
-                                if let Ok(mut local) = presence_slot.lock() {
-                                    local.spotify = None;
-                                }
-                                settings_from_ready(data, &sent, &gtx2, &http2, &em2, &presence_slot);
+                                settings_from_ready(data, &sent, &gtx2, &http2, &em2);
                             }
                         }
                         em2.emit(Event::Gateway(e));
@@ -959,11 +882,10 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             Command::SetStatus { status, custom } => {
                 if let Some(g) = &gateway {
                     let p = gateway::presence_payload(&status, custom.as_ref());
-                    if let Ok(mut local) = local_presence.lock() {
-                        presence_cache::save(&p);
-                        local.base = Some(p);
-                        local.publish(g);
-                    }
+                    presence_cache::save(&p);
+                    let mut extra = rpc_extra.lock().map(|e| e.clone()).unwrap_or_default();
+                    extra.extend(spotify_now.lock().ok().and_then(|s| s.clone()));
+                    let _ = g.send(gateway::presence_update(crate::rpc::compose(&p, &extra)));
                 }
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
@@ -1197,8 +1119,8 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             Command::RpcActivities(list) => {
                 let gen = rpc_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 let (http, gw) = (http.clone(), gateway.clone());
-                let (gen_now, names, assets) = (rpc_gen.clone(), rpc_names.clone(), rpc_assets.clone());
-                let presence_slot = local_presence.clone();
+                let (extra_slot, gen_now, names, assets) = (rpc_extra.clone(), rpc_gen.clone(), rpc_names.clone(), rpc_assets.clone());
+                let spotify_slot = spotify_now.clone();
                 let asset_ids = rpc_asset_ids.clone();
                 tokio::spawn(async move {
                     let mut out = Vec::new();
@@ -1259,15 +1181,17 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                         }
                         out.push(crate::rpc::to_gateway(client_id, &name, activity, &map));
                     }
-                    if let Ok(mut local) = presence_slot.lock() {
-                        if gen_now.load(std::sync::atomic::Ordering::SeqCst) != gen {
-                            return;
-                        }
-                        log::info!("rpc: {} activit{} in presence", out.len(), if out.len() == 1 { "y" } else { "ies" });
-                        local.rpc = out;
-                        if let Some(g) = gw {
-                            local.publish(&g);
-                        }
+                    if gen_now.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    if let Ok(mut e) = extra_slot.lock() {
+                        *e = out.clone();
+                    }
+                    out.extend(spotify_slot.lock().ok().and_then(|s| s.clone()));
+                    let base = presence_cache::load().unwrap_or_else(|| gateway::presence_payload("online", None));
+                    log::info!("rpc: {} activit{} in presence", out.len(), if out.len() == 1 { "y" } else { "ies" });
+                    if let Some(g) = gw {
+                        let _ = g.send(gateway::presence_update(crate::rpc::compose(&base, &out)));
                     }
                 });
             }
@@ -1303,26 +1227,22 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             }
             Command::SpotifyPoll { share, user, fresh } => {
                 use std::sync::atomic::Ordering::SeqCst;
-                if let Ok(mut local) = local_presence.lock() {
-                    local.share_spotify = share;
-                    if !share {
-                        if let (Some(_), Some(g)) = (local.spotify.take(), &gateway) {
-                            local.publish(g);
-                        }
-                        continue;
-                    }
-                    // A new gateway session knows nothing of what was sent before.
-                    if fresh {
-                        local.spotify = None;
+                // (A new gateway session knows nothing of what was sent before.)
+                if fresh {
+                    if let Ok(mut s) = spotify_now.lock() {
+                        *s = None;
                     }
                 }
                 if spotify_busy.swap(true, SeqCst) {
                     continue;
                 }
                 let (http, gw, busy) = (http.clone(), gateway.clone(), spotify_busy.clone());
-                let (slot, cache) = (local_presence.clone(), spotify_token.clone());
+                let (slot, cache, games) = (spotify_now.clone(), spotify_token.clone(), rpc_extra.clone());
                 tokio::spawn(async move {
                     let now = async {
+                        if !share {
+                            return None;
+                        }
                         // The token lasts an hour; "no Spotify here" is asked again every ten minutes.
                         let cached = cache.lock().ok().and_then(|c| c.clone()).filter(|(token, at)| at.elapsed().as_secs() < if token.is_some() { 45 * 60 } else { 10 * 60 });
                         let token = match cached {
@@ -1363,21 +1283,31 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                                 } else {
                                     log::debug!("spotify: currently-playing answered {e:#}");
                                 }
-                                slot.lock().ok().and_then(|s| s.spotify.clone())
+                                slot.lock().ok().and_then(|s| s.clone())
                             }
                         }
                     }
                     .await;
-                    if let Ok(mut local) = slot.lock() {
-                        if local.share_spotify && !crate::rpc::spotify_same(local.spotify.as_ref(), now.as_ref()) {
-                            match &now {
-                                Some(a) => log::info!("spotify: listening to a track ({} ms long) in presence", a["timestamps"]["end"].as_u64().unwrap_or(0).saturating_sub(a["timestamps"]["start"].as_u64().unwrap_or(0))),
-                                None => log::info!("spotify: nothing playing; removed from presence"),
+                    let changed = match slot.lock() {
+                        Ok(mut s) => {
+                            let changed = !crate::rpc::spotify_same(s.as_ref(), now.as_ref());
+                            if changed {
+                                *s = now.clone();
                             }
-                            local.spotify = now;
-                            if let Some(g) = gw {
-                                local.publish(&g);
-                            }
+                            changed
+                        }
+                        Err(_) => false,
+                    };
+                    if changed {
+                        match &now {
+                            Some(a) => log::info!("spotify: listening to a track ({} ms long) in presence", a["timestamps"]["end"].as_u64().unwrap_or(0).saturating_sub(a["timestamps"]["start"].as_u64().unwrap_or(0))),
+                            None => log::info!("spotify: nothing playing; removed from presence"),
+                        }
+                        if let Some(g) = gw {
+                            let base = presence_cache::load().unwrap_or_else(|| gateway::presence_payload("online", None));
+                            let mut extra = games.lock().map(|e| e.clone()).unwrap_or_default();
+                            extra.extend(now);
+                            let _ = g.send(gateway::presence_update(crate::rpc::compose(&base, &extra)));
                         }
                     }
                     busy.store(false, SeqCst);
