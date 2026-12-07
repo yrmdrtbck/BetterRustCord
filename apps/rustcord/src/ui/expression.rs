@@ -790,6 +790,57 @@ enum GifAction {
     Favourite(FavoriteGif),
 }
 
+fn chat_gif_star(ui: &Ui, r: &egui::Response, favorite: bool) -> bool {
+    if !ui.rect_contains_pointer(r.rect) && !r.clicked() { return false; }
+    let star = Rect::from_min_size(r.rect.min + vec2(6.0, 6.0), vec2(28.0, 28.0)).intersect(r.rect);
+    if !star.is_positive() { return false; }
+    let hot = ui.rect_contains_pointer(star);
+    let painter = ui.painter().with_clip_rect(r.rect);
+    painter.rect_filled(star, 6.0, Color32::from_black_alpha(if hot { 210 } else { 150 }));
+    if favorite {
+        painter.text(star.center(), Align2::CENTER_CENTER, GLYPH_STAR_FILLED, icon_font(15.0), GOLD);
+    } else {
+        // The bundled icon font's two star glyphs can both render solid.
+        let points = (0..10).map(|i| {
+            let angle = i as f32 * std::f32::consts::TAU / 10.0 - std::f32::consts::FRAC_PI_2;
+            star.center() + vec2(angle.cos(), angle.sin()) * if i % 2 == 0 { 7.0 } else { 3.2 }
+        }).collect();
+        painter.add(egui::Shape::closed_line(points, Stroke::new(1.25_f32, GOLD)));
+    }
+    r.clicked() && r.interact_pointer_pos().is_some_and(|p| star.contains(p))
+}
+
+#[cfg(test)]
+mod chat_gif_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_click_on_the_top_left_star_toggles_the_gif() {
+        for (at, expected) in [(vec2(12.0, 12.0), true), (vec2(60.0, 40.0), false)] {
+            let ctx = egui::Context::default();
+            crate::style::install_fonts(&ctx);
+            let mut point = pos2(0.0, 0.0);
+            let mut star_click = false;
+            for step in 0..4 {
+                let events = match step {
+                    1 => vec![egui::Event::PointerMoved(point)],
+                    2 | 3 => vec![egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary, pressed: step == 2, modifiers: egui::Modifiers::NONE }],
+                    _ => vec![],
+                };
+                let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (rect, r) = ui.allocate_exact_size(vec2(120.0, 80.0), Sense::click());
+                        point = rect.min + at;
+                        star_click = chat_gif_star(ui, &r, false);
+                        if step == 3 { assert!(r.clicked()); }
+                    });
+                });
+            }
+            assert_eq!(star_click, expected);
+        }
+    }
+}
+
 /// How long the pointer has to rest on a GIF before it plays (only when GIFs
 /// don't play by themselves). Scrolling drags every tile under the pointer:
 /// starting each one's download and decode on the way past made the grid
@@ -1106,13 +1157,35 @@ impl RustCord {
     }
 
     /// The star on a GIF: favourite it, or unfavourite it.
-    fn toggle_favorite_gif(&mut self, gif: FavoriteGif) {
+    pub(super) fn toggle_favorite_gif(&mut self, gif: FavoriteGif) {
+        if self.demo {
+            let f = self.compose.frecency.get_or_insert_with(Frecency::default);
+            let add = !f.is_favorite_gif(&gif.url);
+            f.set_favorite_gif(&gif, add);
+            return;
+        }
         if self.api_busy("expr:fav") {
             return;
         }
         let Some(f) = self.compose.frecency.as_ref() else { return };
         let add = !f.is_favorite_gif(&gif.url);
         self.send_favorite(gif, add, false);
+    }
+
+    /// Return true when the overlay handled the click, not the image viewer.
+    pub(super) fn inline_gif_favorite(&self, ui: &Ui, r: &egui::Response, url: &str, src: &str, video: bool, (w, h): (f32, f32), actions: &mut Vec<super::chat::UiAction>) -> bool {
+        if !ui.rect_contains_pointer(r.rect) && !r.clicked() { return false; }
+        let frecency = self.compose.frecency.as_ref();
+        if frecency.is_none() && !self.demo {
+            actions.push(super::chat::UiAction::LoadGifFavorites);
+            return false;
+        }
+        if !chat_gif_star(ui, r, frecency.is_some_and(|f| f.is_favorite_gif(url))) { return false; }
+        actions.push(super::chat::UiAction::FavoriteGif(FavoriteGif {
+            url: url.to_owned(), src: src.to_owned(), format: if video { 2 } else { 1 },
+            width: w as u32, height: h as u32, order: 0,
+        }));
+        true
     }
 
     /// PATCH settings-proto 2 with just the favourite GIFs field (every

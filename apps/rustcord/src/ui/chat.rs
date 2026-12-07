@@ -43,6 +43,8 @@ pub enum UiAction {
     MemberMenu { guild: Id, user: Box<User>, pos: Pos2 },
     /// Open an image / GIF in the in-app viewer.
     View(crate::features::MediaView),
+    LoadGifFavorites,
+    FavoriteGif(discord::settings_proto::FavoriteGif),
     /// A server tag was clicked: show that server's card.
     OpenTag { guild: Id, pos: Pos2 },
     /// A sticker in a message was clicked: its popout (pack or server).
@@ -1418,6 +1420,8 @@ impl RustCord {
                 }
             }
             UiAction::View(v) => self.viewer = Some(v),
+            UiAction::LoadGifFavorites => self.want_frecency(),
+            UiAction::FavoriteGif(gif) => self.toggle_favorite_gif(gif),
             UiAction::OpenTag { guild, pos } => self.open_tag_popout(guild, pos),
             UiAction::OpenSticker { sticker, channel, message, anchor } => self.open_sticker_popout(sticker, channel, message, anchor),
         }
@@ -2355,11 +2359,15 @@ impl RustCord {
                     }
                     eye.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Hide spoiler").clicked()
                 };
+                let natural = (a.width.unwrap_or(1200) as f32, a.height.unwrap_or(800) as f32);
                 if hide {
                     actions.push(UiAction::HideAttachment(message, a.id));
-                } else if r.clicked() {
+                    return;
+                }
+                // This branch is reached only after a spoiler attachment is revealed.
+                let favorite = is_gif && self.inline_gif_favorite(ui, &r, &a.url, if base.starts_with("bytes://") { base } else { &a.url }, false, natural, actions);
+                if r.clicked() && !favorite {
                     // Open in the viewer, at a size that fits a big window.
-                    let natural = (a.width.unwrap_or(1200) as f32, a.height.unwrap_or(800) as f32);
                     let (vw, vh) = fit(natural.0, natural.1, 1600.0, 1000.0);
                     let image = if is_gif || base.starts_with("bytes://") {
                         if is_gif { a.url.clone() } else { base.clone() }

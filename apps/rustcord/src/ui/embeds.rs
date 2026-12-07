@@ -418,11 +418,13 @@ impl RustCord {
             // later. It plays only if the clip can't.
             let video = e.video_url();
             let r = self.chat_gif(ui, vec2(w, h), 8.0, video.as_deref(), gif, &still);
-            super::note_media(ui, &r, gif.or(video.as_deref()).unwrap_or(&still), e.url.as_deref().unwrap_or(&media.url));
-            if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            let link = e.url.as_deref().filter(|url| !url.is_empty()).unwrap_or(&media.url);
+            super::note_media(ui, &r, gif.or(video.as_deref()).unwrap_or(&still), link);
+            let clip = video.as_deref().filter(|src| !crate::video::failed(src)).or(gif).or(video.as_deref());
+            let favorite = clip.is_some_and(|src| self.inline_gif_favorite(ui, &r, link, src, video.as_deref() == Some(src), (dw, dh), actions));
+            if r.on_hover_cursor(CursorIcon::PointingHand).clicked() && !favorite {
                 let image = gif.map(str::to_owned).unwrap_or(still);
-                let link = e.url.clone().unwrap_or_else(|| media.url.clone());
-                actions.push(UiAction::View(crate::features::MediaView { image, video, link, size: Some((dw, dh)) }));
+                actions.push(UiAction::View(crate::features::MediaView { image, video, link: link.to_owned(), size: Some((dw, dh)) }));
             }
             return;
         }
@@ -451,14 +453,16 @@ impl RustCord {
         let (w, h) = fit(dw, dh, max_w.min(ui.available_width()), max_h);
         let url = media_url(img);
         let shown = media_sized(ui, img, w, h);
-        let r = if let Some(gif) = super::gif_source(&img.url, &url) {
+        let gif = super::gif_source(&img.url, &url);
+        let r = if let Some(gif) = gif {
             let still = super::expression::gif_poster(ui.ctx(), gif);
             self.chat_gif(ui, vec2(w, h), rounding, None, Some(gif), &still)
         } else {
             super::media_image(ui, super::anim(&shown), vec2(w, h), rounding, img.placeholder.as_deref())
         };
         super::note_media(ui, &r, &url, &img.url);
-        if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        let favorite = gif.is_some_and(|src| self.inline_gif_favorite(ui, &r, &img.url, src, false, (dw, dh), actions));
+        if r.on_hover_cursor(CursorIcon::PointingHand).clicked() && !favorite {
             actions.push(UiAction::View(crate::features::MediaView { image: url, video: None, link: img.url.clone(), size: Some((dw, dh)) }));
         }
     }

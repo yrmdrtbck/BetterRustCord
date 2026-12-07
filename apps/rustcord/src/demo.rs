@@ -366,6 +366,23 @@ fn message(id: u64, channel: u64, author: u64, content: &str) -> Value {
         ] }]);
         return v;
     }
+    if let Some(kind) = content.strip_prefix("[[local-gif:").and_then(|s| s.strip_suffix("]]")) {
+        let link = "https://example.invalid/demo/loop.gif";
+        let mut v = message(id, channel, author, "");
+        if kind == "attachment" {
+            v["attachments"] = json!([{
+                "id": "903", "filename": "SPOILER_loop.gif", "url": link,
+                "proxy_url": LOCAL_GIF, "content_type": "image/gif", "width": 180, "height": 92,
+            }]);
+        } else {
+            v["content"] = json!(if kind == "spoiler" { format!("||{link}||") } else { link.to_owned() });
+            v["embeds"] = json!([{
+                "type": "gifv", "url": link,
+                "thumbnail": { "url": LOCAL_GIF, "width": 180, "height": 92 },
+            }]);
+        }
+        return v;
+    }
     if content.starts_with("[[gifv]]") {
         // A GIF link, as Discord embeds it: a looping MP4 clip ("gifv").
         let link = "https://giphy.com/gifs/xT9IgG50Fb7Mi0prBC";
@@ -650,6 +667,9 @@ fn script(channel: u64) -> &'static [(u64, &'static str)] {
         ],
         DM_FERRIS => &[
             (FERRIS, "hey! this is a DM. In demo mode everything is simulated locally 🦀"),
+            (FERRIS, "[[local-gif:plain]]"),
+            (FERRIS, "[[local-gif:spoiler]]"),
+            (FERRIS, "[[local-gif:attachment]]"),
         ],
         DM_GROUP => &[
             (CORRO, "crab rave at 8?"),
@@ -855,6 +875,26 @@ async fn live_script(em: Emitter, ids: Arc<IdGen>, state: Arc<DemoState>) {
     }
 }
 
+const LOCAL_GIF: &str = "bytes://demo/loop.gif";
+
+fn local_gif() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut gif = image::codecs::gif::GifEncoder::new(&mut bytes);
+        gif.set_repeat(image::codecs::gif::Repeat::Infinite).expect("encode demo GIF");
+        for (i, color) in [[245, 70, 90, 255], [45, 205, 235, 255]].into_iter().enumerate() {
+            let mut frame = image::RgbaImage::from_pixel(180, 92, image::Rgba(color));
+            for y in 27..65 {
+                for x in 38 + 68 * i as u32..76 + 68 * i as u32 {
+                    frame.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+                }
+            }
+            gif.encode_frame(image::Frame::from_parts(frame, 0, 0, image::Delay::from_numer_denom_ms(450, 1))).expect("encode demo GIF frame");
+        }
+    }
+    bytes
+}
+
 pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
     let ids = Arc::new(IdGen(AtomicU64::new(0)));
     let state = Arc::new(DemoState::default());
@@ -866,6 +906,9 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
     while let Some(cmd) = rx.recv().await {
         match cmd {
             Command::Login { .. } => {
+                if let Some(ctx) = em.ctx() {
+                    ctx.include_bytes(LOCAL_GIF, local_gif());
+                }
                 em.emit(Event::Gateway(GatewayEvent::Connecting));
                 sleep(Duration::from_millis(300)).await;
                 em.emit(Event::Settings(demo_settings()));
