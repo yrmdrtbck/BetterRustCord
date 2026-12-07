@@ -127,6 +127,10 @@ pub const SETTINGS_PAGES: [(&str, &str); 19] = [
     ("GUILD_TEMPLATES", "Server Template"),
 ];
 
+fn mark_read_row(store: &crate::store::Store, g: Id) -> Row {
+    Row::Item { glyph: None, label: "Mark as Read".into(), sub: None, act: GuildAct::MarkRead, danger: false, enabled: store.can_mark_guild_read(g) }
+}
+
 impl RustCord {
     /// Right-click on a server icon.
     pub fn open_guild_menu(&mut self, guild: Id, at: Pos2) {
@@ -172,7 +176,7 @@ impl RustCord {
         let muted = self.store.muted_guilds.contains(&g);
         let mut rows = Vec::new();
 
-        rows.push(Row::Item { glyph: None, label: "Mark as Read".into(), sub: None, act: GuildAct::MarkRead, danger: false, enabled: self.store.guild_unread(g) });
+        rows.push(mark_read_row(&self.store, g));
         rows.push(Row::Sep);
         if has(permissions::CREATE_INSTANT_INVITE) {
             rows.push(item(None, "Invite to Server", GuildAct::Invite));
@@ -373,20 +377,10 @@ impl RustCord {
     /// "Mark as Read": every unread channel and thread of the server, in one
     /// bulk ack like Discord's.
     pub fn mark_guild_read(&mut self, g: Id) {
-        let ids: Vec<Id> = self
-            .store
-            .channels
-            .values()
-            .filter(|c| c.guild_id == Some(g) && (self.store.is_unread(c.id) || self.store.mentions(c.id) > 0))
-            .map(|c| c.id)
-            .collect();
-        let mut states = Vec::new();
-        for ch in ids {
+        let states: Vec<_> = self.store.mark_guild_read(g).into_iter().map(|(ch, msg)| {
             self.unread_marker.remove(&ch);
-            if let Some(msg) = self.store.mark_read(ch) {
-                states.push(json!({ "channel_id": ch.to_string(), "message_id": msg.to_string(), "read_state_type": 0 }));
-            }
-        }
+            json!({ "channel_id": ch.to_string(), "message_id": msg.to_string(), "read_state_type": 0 })
+        }).collect();
         if self.new_since.is_some_and(|n| self.store.channels.get(&n.channel).is_some_and(|c| c.guild_id == Some(g))) {
             self.new_since = None;
         }
@@ -1193,6 +1187,18 @@ fn sep(ui: &mut Ui, t: &Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mark_read_row_enabled_for_a_mention_without_unread_dot() {
+        let mut store = crate::store::Store::default();
+        let guild = store.upsert_guild(&json!({"id":"1", "name":"Server", "channels":[
+            {"id":"11", "type":0, "last_message_id":"20"}
+        ]})).unwrap();
+        store.message_ack(&json!({"channel_id":"11", "message_id":"20", "mention_count":1}));
+        assert!(!store.guild_unread(guild));
+        assert_eq!(store.guild_mentions(guild), 1);
+        assert!(matches!(mark_read_row(&store, guild), Row::Item { act: GuildAct::MarkRead, enabled: true, .. }));
+    }
 
     #[test]
     fn labels() {

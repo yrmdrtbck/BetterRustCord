@@ -202,6 +202,52 @@ pub struct ReadState {
     pub mentions: u32,
 }
 
+#[cfg(test)]
+mod guild_read_tests {
+    use super::*;
+
+    fn fixture() -> Store {
+        let mut store = Store::default();
+        for (guild, channel) in [("1", "11"), ("2", "21")] {
+            store.upsert_guild(&serde_json::json!({"id": guild, "name": "Server", "channels": [
+                {"id": channel, "type": 0, "last_message_id": "30"}
+            ]})).unwrap();
+            store.read_states.insert(Id(channel.parse().unwrap()), ReadState { last_read: Some(Id(20)), mentions: 1 });
+        }
+        store
+    }
+
+    #[test]
+    fn mark_guild_read_snapshots_only_the_target_servers_channels() {
+        let mut store = fixture();
+        store.upsert_channel(&serde_json::json!({"id": "12", "guild_id": "1", "type": 11, "parent_id": "11", "last_message_id": "40", "member": {}}));
+        store.upsert_channel(&serde_json::json!({"id": "13", "guild_id": "1", "type": 0, "last_message_id": "50"}));
+        store.muted_channels.insert(Id(13));
+        store.upsert_channel(&serde_json::json!({"id": "14", "guild_id": "1", "type": 0}));
+        store.read_states.insert(Id(14), ReadState { last_read: Some(Id(35)), mentions: 1 });
+        let mut acks = store.mark_guild_read(Id(1));
+        acks.sort_unstable();
+        assert_eq!(acks, [(Id(11), Id(30)), (Id(12), Id(40)), (Id(13), Id(50)), (Id(14), Id(35))]);
+        assert!(!store.guild_unread(Id(1)));
+        assert_eq!(store.guild_mentions(Id(1)), 0);
+        assert!(store.mark_guild_read(Id(1)).is_empty());
+        assert!(store.is_unread(Id(21)));
+        assert_eq!(store.mentions(Id(21)), 1);
+    }
+
+    #[test]
+    fn mark_guild_read_echo_preserves_a_newer_unread_mention() {
+        let mut store = fixture();
+        assert_eq!(store.mark_guild_read(Id(1)), [(Id(11), Id(30))]);
+        // The same store updates made by MESSAGE_CREATE when a new mention arrives.
+        store.channels.get_mut(&Id(11)).unwrap().last_message_id = Some(Id(31));
+        store.read_states.get_mut(&Id(11)).unwrap().mentions += 1;
+        store.message_ack(&serde_json::json!({"channel_id":"11", "message_id":"30", "mention_count":0}));
+        assert!(store.is_unread(Id(11)));
+        assert_eq!(store.mentions(Id(11)), 1);
+    }
+}
+
 /// A server's notification settings beyond the level and mute.
 #[derive(Clone, Debug)]
 pub struct GuildNotify {
@@ -1140,7 +1186,11 @@ impl Store {
 
     /// [`is_unread`] with the server's [`base_perms`] already known.
     fn is_unread_with(&self, c: &Channel, base: Option<u64>) -> bool {
-        if !channel_kind::is_text(c.kind) || self.muted_channels.contains(&c.id) {
+        !self.muted_channels.contains(&c.id) && self.has_unread_messages(c, base)
+    }
+
+    fn has_unread_messages(&self, c: &Channel, base: Option<u64>) -> bool {
+        if !channel_kind::is_text(c.kind) {
             return false;
         }
         let Some(last) = c.last_message_id else { return false };
@@ -1178,6 +1228,35 @@ impl Store {
 
     pub fn guild_mentions(&self, gid: Id) -> u32 {
         self.guild_channel_ids(gid).map(|c| self.mentions(c)).sum()
+    }
+
+    /// Mutes hide unread indicators, but don't disable an explicit mark-as-read.
+    pub fn can_mark_guild_read(&self, guild: Id) -> bool {
+        self.guild_read_targets(guild).next().is_some()
+    }
+
+    fn guild_read_targets(&self, guild: Id) -> impl Iterator<Item = (Id, Id)> + '_ {
+        let base = self.base_perms(guild);
+        self.guild_channel_ids(guild).filter_map(move |ch| {
+            let c = self.channels.get(&ch).filter(|c| c.guild_id == Some(guild))?;
+            let rs = self.read_states.get(&ch);
+            if !rs.is_some_and(|r| r.mentions > 0) && !self.has_unread_messages(c, base) {
+                return None;
+            }
+            // A mention can outlive an unloaded/deleted last message. Use the
+            // known read marker in that case, and never move it backwards.
+            c.last_message_id.max(rs.and_then(|r| r.last_read)).map(|msg| (ch, msg))
+        })
+    }
+
+    /// Mark each unread or mentioned channel in this server locally and return
+    /// the exact message IDs for the outgoing acknowledgments.
+    pub fn mark_guild_read(&mut self, guild: Id) -> Vec<(Id, Id)> {
+        let targets: Vec<_> = self.guild_read_targets(guild).collect();
+        for &(ch, msg) in &targets {
+            self.read_states.insert(ch, ReadState { last_read: Some(msg), mentions: 0 });
+        }
+        targets
     }
 
     /// Mark a channel read locally. Returns the message to ack, if it changed.
@@ -1232,8 +1311,17 @@ impl Store {
         if !manual && id.is_some_and(|id| rs.last_read.is_some_and(|r| id < r)) {
             return;
         }
+        let mentions = v["mention_count"].as_u64().unwrap_or(0) as u32;
+        // An echo of our optimistic read marker predates messages beyond it.
+        // Don't erase mentions that arrived while its request was in flight.
+        if !manual && id == rs.last_read && id.is_some_and(|id| {
+            self.channels.get(&ch).and_then(|c| c.last_message_id).is_some_and(|last| last > id)
+        }) {
+            rs.mentions = rs.mentions.max(mentions);
+        } else {
+            rs.mentions = mentions;
+        }
         rs.last_read = id.or(rs.last_read);
-        rs.mentions = v["mention_count"].as_u64().unwrap_or(0) as u32;
     }
 
     pub fn apply_guild_settings(&mut self, s: &Value) {
