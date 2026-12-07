@@ -242,6 +242,7 @@ pub struct Store {
     pub messages: HashMap<Id, ChannelMessages>,
     /// Your own role ids per guild, for permission checks.
     pub my_roles: HashMap<Id, Vec<Id>>,
+    deleted_roles: HashSet<(Id, Id)>,
     pub users: HashMap<Id, User>,
     pub typing: HashMap<Id, Vec<Typist>>,
     pub read_states: HashMap<Id, ReadState>,
@@ -368,8 +369,6 @@ impl Store {
             discord::http::set_account_locale(locale);
         }
         self.session_id = d["session_id"].as_str().map(str::to_string);
-        let me = self.me_id();
-
         // The compact READY lists everyone once; DMs, friends and members
         // then name them by ID.
         for u in d["users"].as_array().into_iter().flatten() {
@@ -391,10 +390,6 @@ impl Store {
                 if let Some(members) = members {
                     for m in members {
                         self.remember_member(gid, m);
-                        let uid = Id::from_value(&m["user_id"]).or_else(|| Id::from_value(&m["user"]["id"]));
-                        if me.is_some() && uid == me {
-                            self.my_roles.insert(gid, ids(&m["roles"]));
-                        }
                     }
                 }
             }
@@ -638,17 +633,12 @@ impl Store {
         }
         // Initial members (classic READY / GUILD_CREATE list your own member
         // and any others): keep their per-server info and your roles for permissions.
-        let me = self.me_id();
         for m in g["members"].as_array().into_iter().flatten() {
             self.remember_member(id, m);
             if let Ok(u) = User::deserialize(&m["user"]) {
                 if !u.username.is_empty() {
                     self.users.entry(u.id).or_insert(u);
                 }
-            }
-            let uid = Id::from_value(&m["user"]["id"]).or_else(|| Id::from_value(&m["user_id"]));
-            if me.is_some() && uid == me {
-                self.my_roles.insert(id, ids(&m["roles"]));
             }
         }
         self.guilds.insert(id, GuildState { guild, channels: channel_ids });
@@ -668,6 +658,7 @@ impl Store {
         }
         self.guild_order.retain(|g| *g != id);
         self.my_roles.remove(&id);
+        self.deleted_roles.retain(|(guild, _)| *guild != id);
     }
 
     pub fn upsert_channel(&mut self, v: &Value) {
@@ -769,6 +760,7 @@ impl Store {
 
     pub fn upsert_role(&mut self, v: &Value) {
         let (Some(gid), Ok(role)) = (Id::from_value(&v["guild_id"]), Role::deserialize(&v["role"])) else { return };
+        self.deleted_roles.remove(&(gid, role.id));
         if let Some(g) = self.guilds.get_mut(&gid) {
             g.guild.roles.retain(|r| r.id != role.id);
             g.guild.roles.push(role);
@@ -777,17 +769,12 @@ impl Store {
 
     pub fn remove_role(&mut self, v: &Value) {
         let (Some(gid), Some(rid)) = (Id::from_value(&v["guild_id"]), Id::from_value(&v["role_id"])) else { return };
+        self.deleted_roles.insert((gid, rid));
         if let Some(g) = self.guilds.get_mut(&gid) {
             g.guild.roles.retain(|r| r.id != rid);
         }
-    }
-
-    pub fn member_update(&mut self, v: &Value) {
-        let me = self.me_id();
-        if Id::from_value(&v["user"]["id"]) == me && me.is_some() {
-            if let Some(gid) = Id::from_value(&v["guild_id"]) {
-                self.my_roles.insert(gid, ids(&v["roles"]));
-            }
+        if let Some(roles) = self.my_roles.get_mut(&gid) {
+            roles.retain(|r| *r != rid);
         }
     }
 
@@ -1001,6 +988,23 @@ impl Store {
         self.nick_in(guild, channel, user.id).unwrap_or_else(|| user.display_name().to_string())
     }
 
+    /// REST/history messages may omit the guild ID supplied by the gateway.
+    pub fn message_guild(&self, m: &Message) -> Option<Id> {
+        m.guild_id.or_else(|| self.channels.get(&m.channel_id).and_then(|c| c.guild_id))
+    }
+
+    pub fn role_mention_label(&self, m: &Message, role: Id) -> String {
+        let guild = self.message_guild(m);
+        let name = self.role_name(guild, role).unwrap_or_else(|| {
+            if guild.is_some_and(|g| self.deleted_roles.contains(&(g, role))) {
+                "deleted-role".into()
+            } else {
+                "unknown-role".into()
+            }
+        });
+        format!("@{name}")
+    }
+
     pub fn role_name(&self, guild: Option<Id>, role: Id) -> Option<String> {
         let g = self.guilds.get(&guild?)?;
         g.guild.roles.iter().find(|r| r.id == role).map(|r| r.name.clone())
@@ -1200,13 +1204,20 @@ impl Store {
         if m.author.id == me {
             return false;
         }
-        if m.guild_id.is_none() {
-            return true; // every DM message counts, like Discord's badge
-        }
-        let roles = m.guild_id.and_then(|g| self.my_roles.get(&g));
+        self.is_dm_channel(m.channel_id) || self.message_mentions_me(m)
+    }
+
+    /// The chat row uses explicit mentions, not the implicit DM badge rule.
+    pub fn message_mentions_me(&self, m: &Message) -> bool {
+        let Some(me) = self.me_id() else { return false };
+        let guild = self.message_guild(m);
+        let settings = guild.and_then(|g| self.guild_notify.get(&g));
         m.mentions.iter().any(|u| u.id == me)
-            || m.mention_everyone
-            || roles.is_some_and(|r| m.mention_roles.iter().any(|id| r.contains(id)))
+            || (m.mention_everyone && !settings.is_some_and(|s| s.suppress_everyone))
+            // Use Discord's mention metadata, not raw <@&…> in the content.
+            || (m.author.id != me && !settings.is_some_and(|s| s.suppress_roles)
+                && guild.and_then(|g| self.my_roles.get(&g))
+                    .is_some_and(|roles| m.mention_roles.iter().any(|id| roles.contains(id))))
     }
 
     pub fn message_ack(&mut self, v: &Value) {
@@ -1409,6 +1420,9 @@ impl Store {
     /// Like [`Self::remember_member`], when the member's user ID is already known
     /// (e.g. from `MESSAGE_CREATE.author`, `VOICE_STATE_UPDATE.user_id`, `TYPING_START.user_id`).
     pub fn remember_member_as(&mut self, guild: Id, uid: Id, m: &Value) {
+        if self.me_id() == Some(uid) && m["roles"].is_array() {
+            self.my_roles.insert(guild, ids(&m["roles"]));
+        }
         let info = self.members.entry((guild, uid)).or_default();
         if m.get("nick").is_some() {
             info.nick = member_str(m, "nick");

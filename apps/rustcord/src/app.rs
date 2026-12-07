@@ -1909,7 +1909,6 @@ impl RustCord {
                         }
                     }
                 }
-                self.store.member_update(&d)
             }
             "USER_UPDATE" => {
                 if let Ok(mut u) = discord::model::User::deserialize(&d) {
@@ -1971,7 +1970,7 @@ impl RustCord {
                 // (Someone accepting your friend request: its text is your own note,
                 // so the alert says what happened instead.)
                 let text = if msg.kind == 67 { "Accepted your friend request.".to_string() } else { msg.content.clone() };
-                let alert = (pings && !ephemeral).then(|| (msg.guild_id, self.store.nick_in(None, Some(channel), author).unwrap_or_else(|| msg.display_name().to_string()), text));
+                let alert = (pings && !ephemeral).then(|| (self.store.message_guild(&msg), self.store.nick_in(None, Some(channel), author).unwrap_or_else(|| msg.display_name().to_string()), text));
                 if let Some(c) = self.store.channels.get_mut(&channel).filter(|_| !ephemeral) {
                     c.last_message_id = Some(msg.id);
                 }

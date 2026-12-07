@@ -2581,7 +2581,7 @@ impl RustCord {
 
     /// The message's server (history messages don't say; their channel does).
     pub(super) fn guild_of(&self, m: &Message) -> Option<Id> {
-        m.guild_id.or_else(|| self.store.channels.get(&m.channel_id).and_then(|c| c.guild_id))
+        self.store.message_guild(m)
     }
 
     /// Effective avatar URI for `m`'s author in `guild`: prefers live
@@ -2672,7 +2672,7 @@ impl RustCord {
             let inner = &tail[1..end];
             let id = |s: &str| s.parse::<u64>().ok().map(Id);
             let replaced = if let Some(r) = inner.strip_prefix("@&") {
-                id(r).map(|r| format!("@{}", self.store.role_name(m.guild_id, r).unwrap_or_else(|| "deleted-role".into())))
+                id(r).map(|r| self.store.role_mention_label(m, r))
             } else if let Some(u) = inner.strip_prefix("@!").or_else(|| inner.strip_prefix('@')) {
                 id(u).map(|u| format!("@{}", self.user_name(m, u)))
             } else if let Some(c) = inner.strip_prefix('#') {
@@ -2978,7 +2978,7 @@ impl RustCord {
             } else {
                 ui.rect_contains_pointer(rect)
             };
-        let mentions_me = me.is_some_and(|me| m.mentions.iter().any(|u| u.id == me)) || m.mention_everyone;
+        let mentions_me = self.store.message_mentions_me(m);
         // Rencord's MessageSelect: a circle beside the message while Ctrl +
         // Shift is held (and on the checked ones after), the row one big button.
         let picked = self.picked_msgs.0 == m.channel_id && self.picked_msgs.1.contains(&m.id);
@@ -3704,7 +3704,7 @@ impl RustCord {
                     Inline::Link { text, style, .. } => measure(text, FontId::new(size, crate::style::markup_family(style.bold, style.italic))),
                     Inline::User(id) => chip(format!("@{}", self.user_name(m, *id))),
                     Inline::Channel(id) => chip(self.store.channel_name(*id)) + size + 2.0,
-                    Inline::Role(id) => chip(format!("@{}", self.store.role_name(m.guild_id, *id).unwrap_or_else(|| "deleted-role".into()))),
+                    Inline::Role(id) => chip(self.store.role_mention_label(m, *id)),
                     Inline::Everyone(word) => chip(word.to_string()),
                     Inline::Command(name) => chip(format!("/{name}")),
                     Inline::Nav(label) => chip(label.to_string()),
@@ -3884,10 +3884,10 @@ impl RustCord {
                         }
                     }
                     Inline::Role(id) => {
-                        let name = self.store.role_name(m.guild_id, *id).unwrap_or_else(|| "deleted-role".into());
+                        let label = self.store.role_mention_label(m, *id);
                         // Coloured roles tint their mention.
                         let rc = self.store.role_color(self.guild_of(m), &[*id]).filter(|c| *c != 0).map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
-                        mention_chip_with(ui, t, None, format!("@{name}"), size, rc, false);
+                        mention_chip_with(ui, t, None, label, size, rc, false);
                     }
                     Inline::Everyone(word) => {
                         mention_chip_with(ui, t, None, word.to_string(), size, None, false);
@@ -5024,6 +5024,56 @@ impl RustCord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn role_mention_row_highlights_only_for_an_effective_role_ping() {
+        use serde_json::json;
+        let mut store = crate::store::Store::default();
+        store.load_ready(&json!({
+            "user": { "id": "1", "username": "me" },
+            "guilds": [{ "id": "500", "name": "Server", "roles": [{ "id": "700", "name": "Jobless" }],
+                "channels": [{ "id": "10", "type": 0 }] }],
+            "merged_members": [[{ "user_id": "1", "roles": ["700"] }]],
+        }));
+        let mut message: Message = serde_json::from_value(json!({
+            "id": "100", "channel_id": "10", "author": { "id": "2", "username": "sender" },
+            "content": "<@&700>", "mention_roles": ["700"],
+        })).unwrap();
+        assert!(store.message_mentions_me(&message));
+        store.guild_notify.entry(Id(500)).or_default().suppress_roles = true;
+        assert!(!store.message_mentions_me(&message));
+        store.guild_notify.get_mut(&Id(500)).unwrap().suppress_roles = false;
+        message.mention_roles.clear();
+        assert!(!store.message_mentions_me(&message));
+        message.mention_roles.push(Id(701));
+        assert!(!store.message_mentions_me(&message));
+        message.mentions.push(store.me.clone().unwrap());
+        assert!(store.message_mentions_me(&message));
+    }
+
+    #[test]
+    fn role_mention_label_resolves_after_reconnect_without_message_guild_id() {
+        use serde_json::json;
+        let mut store = crate::store::Store::default();
+        let ready = json!({
+            "user": { "id": "1", "username": "me" },
+            "guilds": [{ "id": "500", "properties": { "name": "Server" },
+                "roles": [{ "id": "700", "name": "Jobless" }], "channels": [{ "id": "10", "type": 0 }] }],
+        });
+        store.load_ready(&ready);
+        let mut message = Message { guild_id: Some(Id(500)), channel_id: Id(10), ..Default::default() };
+        assert_eq!(store.role_mention_label(&message, Id(700)), "@Jobless");
+        store.load_ready(&ready);
+        message.guild_id = None; // REST history lacks the gateway's guild_id.
+        assert_eq!(store.role_mention_label(&message, Id(700)), "@Jobless");
+
+        let mut partial = ready;
+        partial["guilds"][0].as_object_mut().unwrap().remove("roles");
+        store.load_ready(&partial);
+        assert_eq!(store.role_mention_label(&message, Id(700)), "@unknown-role");
+        store.remove_role(&json!({ "guild_id": "500", "role_id": "700" }));
+        assert_eq!(store.role_mention_label(&message, Id(700)), "@deleted-role");
+    }
 
     #[test]
     fn image_attachment_reveal_is_scoped_to_its_message_and_id() {
