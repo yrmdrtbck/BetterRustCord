@@ -318,9 +318,14 @@ fn parse_presence(v: &Value) -> Option<(Id, Presence)> {
     if *TRACE.get_or_init(|| crate::diagnostics::dev_var("RUSTCORD_TRACE_USER").ok().and_then(|s| s.parse().ok())) == Some(id.0) {
         log::info!("presence for {id}: {v}");
     }
+    let activities = parse_activities(&v["activities"]);
+    let client_status = discord::model::ClientStatus::deserialize(&v["client_status"]).unwrap_or_default();
+    Some((id, Presence { status, activities, client_status }))
+}
+
+fn parse_activities(v: &Value) -> Vec<Activity> {
     // One odd activity mustn't drop the rest.
-    let activities = v["activities"]
-        .as_array()
+    v.as_array()
         .map(|a| {
             a.iter()
                 .filter_map(|x| match Activity::deserialize(x) {
@@ -332,9 +337,7 @@ fn parse_presence(v: &Value) -> Option<(Id, Presence)> {
                 })
                 .collect()
         })
-        .unwrap_or_default();
-    let client_status = discord::model::ClientStatus::deserialize(&v["client_status"]).unwrap_or_default();
-    Some((id, Presence { status, activities, client_status }))
+        .unwrap_or_default()
 }
 
 /// Accepts `{entries: [...]}` or a bare array.
@@ -472,15 +475,10 @@ impl Store {
             }
         }
 
-        // Your own status from the sessions list (what other clients show you as).
-        if let Some(s) = d["sessions"].as_array().and_then(|a| a.first()) {
-            if let Some(st) = s["status"].as_str() {
-                self.my_status = st.to_string();
-            }
-        }
         if self.my_status.is_empty() {
             self.my_status = "online".into();
         }
+        self.sessions_replace(&d["sessions"]);
 
         if reconnect {
             for cm in self.messages.values_mut() {
@@ -1399,7 +1397,7 @@ impl Store {
         for (u, p) in fresh_presences {
             // People RustCord already tracks get live PRESENCE_UPDATEs; the list's
             // copy is this server's view and mustn't replace theirs.
-            if !self.presence_ts.contains_key(&u.id) && (p.status != "offline" || self.presences.contains_key(&u.id)) {
+            if Some(u.id) != self.me_id() && !self.presence_ts.contains_key(&u.id) && (p.status != "offline" || self.presences.contains_key(&u.id)) {
                 self.presences.insert(u.id, p);
             }
             self.users.entry(u.id).or_insert(u);
@@ -1687,10 +1685,23 @@ impl Store {
     }
 
     pub fn sessions_replace(&mut self, v: &Value) {
-        let list = v.as_array();
-        let all = list.and_then(|a| a.iter().find(|s| s["session_id"] == "all")).or_else(|| list.and_then(|a| a.first()));
+        let Some(list) = v.as_array() else { return };
+        let all = list.iter().find(|s| s["session_id"] == "all").or_else(|| list.first());
         if let Some(st) = all.and_then(|s| s["status"].as_str()) {
             self.my_status = st.to_string();
+        }
+        // Our profiles use the same activity store as friends' profiles, but
+        // our account-wide presence comes from the session snapshot, not from
+        // the per-guild/friend presence updates that may hide activities.
+        if let Some(me) = self.me_id() {
+            if let Some(session) = all {
+                self.presences.insert(
+                    me,
+                    Presence { status: self.my_status.clone(), activities: parse_activities(&session["activities"]), client_status: Default::default() },
+                );
+            } else {
+                self.presences.remove(&me);
+            }
         }
     }
 
@@ -1907,6 +1918,53 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn own_spotify_is_loaded_from_ready_sessions() {
+        let mut store = Store::default();
+        store.load_ready(&json!({
+            "user": { "id": "1", "username": "me" },
+            "sessions": [
+                { "session_id": "local", "status": "idle", "activities": [] },
+                { "session_id": "all", "status": "online", "activities": [
+                    { "type": 2, "name": "Spotify", "details": "Synthetic song", "sync_id": "track" },
+                    { "type": "invalid" },
+                    { "type": 4, "name": "Custom Status", "state": "hello" },
+                    { "type": 0, "name": "Synthetic game" }
+                ] }
+            ]
+        }));
+        let acts = store.presences.get(&Id(1)).map(|p| p.activities.as_slice()).unwrap_or_default();
+        assert_eq!(acts.iter().map(|a| a.kind).collect::<Vec<_>>(), [2, 4, 0]);
+        assert_eq!(acts[0].sync_id.as_deref(), Some("track"));
+        assert_eq!(store.status_of(Id(1)), "online");
+    }
+
+    #[test]
+    fn own_spotify_updates_and_clears_without_affecting_friend_presence() {
+        let mut store = Store { me: Some(User { id: Id(1), ..Default::default() }), ..Default::default() };
+        let spotify = json!({ "type": 2, "name": "Spotify", "sync_id": "track" });
+        store.presence_update(&json!({ "user_id": "2", "status": "online", "activities": [spotify] }));
+        store.sessions_replace(&json!([{ "session_id": "local", "status": "online", "activities": [spotify] }]));
+        store.presence_update(&json!({ "user_id": "1", "status": "offline", "activities": [] }));
+        assert_eq!(store.presences.get(&Id(1)).map(|p| p.activities.len()), Some(1));
+        store.sessions_replace(&json!([{ "session_id": "local", "status": "invisible", "activities": [] }]));
+        assert!(store.presences[&Id(1)].activities.is_empty());
+        assert_eq!(store.dot_status(Id(1)), "offline");
+        assert_eq!(store.presences[&Id(2)].activities.len(), 1);
+    }
+
+    #[test]
+    fn own_spotify_survives_a_member_list_that_hides_activities() {
+        let mut store = Store { me: Some(User { id: Id(1), ..Default::default() }), ..Default::default() };
+        store.sessions_replace(&json!([{ "session_id": "all", "status": "online", "activities": [{ "type": 2, "name": "Spotify" }] }]));
+        store.member_list_update(&json!({
+            "guild_id": "10", "id": "everyone", "ops": [{ "op": "SYNC", "range": [0, 0], "items": [{
+                "member": { "user": { "id": "1", "username": "me" }, "presence": { "user_id": "1", "status": "online", "activities": [] } }
+            }] }]
+        }));
+        assert_eq!(store.presences.get(&Id(1)).map(|p| p.activities.len()), Some(1));
+    }
 
     fn rows(store: &Store, gid: Id) -> Vec<String> {
         store
