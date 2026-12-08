@@ -852,14 +852,27 @@ fn wheel_points_per_notch() -> f32 {
     40.0
 }
 
-/// Prefer the system UI font where available, and add symbol/emoji
-/// fallbacks so more of Discord's text renders.
+/// Install the bundled fonts and fallbacks. Native windows also prefer local
+/// fonts where available and use the system's text antialiasing setting.
 pub fn install_fonts(ctx: &egui::Context) {
-    use_system_text_antialiasing();
+    install_fonts_impl(ctx, true);
+}
+
+/// Keep egui layout tests independent of fonts installed by the user or OS.
+pub(crate) fn install_bundled_fonts(ctx: &egui::Context) {
+    install_fonts_impl(ctx, false);
+}
+
+fn install_fonts_impl(ctx: &egui::Context, use_system: bool) {
+    if use_system {
+        use_system_text_antialiasing();
+    }
     let mut fonts = FontDefinitions::default();
-    let (gg_regular, gg_heavy) = find_gg_sans();
+    let (gg_regular, gg_heavy) = if use_system { find_gg_sans() } else { (None, None) };
     // (On Windows, files in its font folder.)
-    let candidates: &[(&str, &str, bool)] = if cfg!(windows) {
+    let candidates: &[(&str, &str, bool)] = if !use_system {
+        &[]
+    } else if cfg!(windows) {
         &[
             ("segoe-ui", "segoeui.ttf", true),
             ("segoe-symbol", "seguisym.ttf", false),
@@ -955,7 +968,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     // ("gg sans", "Noto Sans", "Helvetica Neue", Helvetica, Arial): gg sans
     // has neither, and on Windows Arial is the first of the rest that does.
     #[cfg(windows)]
-    if let Some(data) = font_file(windows_fonts().join("arial.ttf")) {
+    if let Some(data) = use_system.then(|| font_file(windows_fonts().join("arial.ttf"))).flatten() {
         fonts.font_data.insert(ARIAL_RTL.into(), data.only(hebrew_or_arabic));
         fonts.families.entry(FontFamily::Proportional).or_default().insert(primary_pos, ARIAL_RTL.into());
         fonts.families.entry(FontFamily::Monospace).or_default().push(ARIAL_RTL.into());
@@ -987,7 +1000,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     // A real bold face for **bold**, names and headings. Always defined (it
     // falls back to the regular fonts) because egui panics on unknown families.
     let mut bold = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    if cfg!(windows) {
+    if use_system && cfg!(windows) {
         if let Some(data) = font_file(windows_fonts().join("segoeuib.ttf")) {
             fonts.font_data.insert("segoe-ui-bold".into(), data);
             bold.insert(0, "segoe-ui-bold".into());
@@ -1068,10 +1081,12 @@ pub fn install_fonts(ctx: &egui::Context) {
         icons.push("discord-icons-fallback".into());
     }
     #[cfg(windows)]
-    for file in ["SegoeIcons.ttf", "segmdl2.ttf"] {
-        if let Some(data) = font_file(windows_fonts().join(file)) {
-            fonts.font_data.insert(file.into(), data);
-            icons.push(file.to_string());
+    if use_system {
+        for file in ["SegoeIcons.ttf", "segmdl2.ttf"] {
+            if let Some(data) = font_file(windows_fonts().join(file)) {
+                fonts.font_data.insert(file.to_string(), data);
+                icons.push(file.to_string());
+            }
         }
     }
     icons.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());

@@ -57,6 +57,7 @@ pub mod spotify_player;
 pub mod app_directory;
 pub mod voice_notice;
 pub mod updates;
+mod update_history;
 
 use crate::app::{RustCord, Screen};
 use crate::style::{color_for, icon, icon_font, Theme};
@@ -82,10 +83,20 @@ pub const HEADER: f32 = 48.0;
 /// Space kept free under the server and channel lists for the floating user panel.
 pub const USER_PANEL_SPACE: f32 = 72.0;
 
+#[cfg(test)]
+mod title_bar_tests;
+
 impl RustCord {
     /// Discord-style title bar: where you are in the middle, window buttons on
     /// the right; drag to move, double-click to maximise.
     pub fn title_bar(&mut self, ctx: &egui::Context) {
+        if self.screen != Screen::Main
+            || self.settings_open
+            || (self.update_history_opened.is_some()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+        {
+            self.update_history_opened = None;
+        }
         let t = self.theme.clone();
         let location: Option<(Option<String>, String)> = match self.screen {
             Screen::Login => Some((None, "RustCord".into())),
@@ -140,25 +151,50 @@ impl RustCord {
                     }
                 }
                 let main = self.screen == Screen::Main;
-                // Help and Inbox, left of the window buttons.
+                // Help, Inbox, and update history, left of the window buttons.
                 let mut open_inbox = None;
                 if main {
                     x -= 8.0;
-                    for (glyph, tip, which) in [(icon::HELP, "Help", 0), (icon::INBOX, "Inbox", 1)] {
+                    for (glyph, tip, which) in [
+                        (icon::HELP, "Help", 0),
+                        (icon::INBOX, "Inbox", 1),
+                        (icon::FILE, update_history::TITLE, update_history::TOOL_INDEX),
+                    ] {
                         let r = Rect::from_center_size(pos2(x - 14.0, bar.center().y), vec2(28.0, 24.0));
                         x -= 32.0;
                         let b = ui.interact(r, egui::Id::new(("title_tool", which)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let active = which == 1 && self.inbox.is_some();
+                        let active = match which {
+                            1 => self.inbox.is_some(),
+                            update_history::TOOL_INDEX => self.update_history_opened.is_some(),
+                            _ => false,
+                        };
                         if b.hovered() || active {
                             ui.painter().rect_filled(r, 4.0, t.bg_hover);
+                        }
+                        if which == update_history::TOOL_INDEX {
+                            b.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, tip));
+                            if b.has_focus() {
+                                ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0_f32, t.border_subtle));
+                            }
                         }
                         let c = if b.hovered() || active { t.header_primary } else { t.interactive_normal };
                         ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, icon_font(15.0), c);
                         if b.on_hover_text(tip).clicked() {
-                            if which == 0 {
-                                ctx.open_url(egui::OpenUrl::new_tab("https://support.discord.com"));
-                            } else {
-                                open_inbox = Some(pos2(r.right(), bar.bottom() + 4.0));
+                            match which {
+                                0 => ctx.open_url(egui::OpenUrl::new_tab("https://support.discord.com")),
+                                1 => open_inbox = Some(pos2(r.right(), bar.bottom() + 4.0)),
+                                // Global shortcuts run before the title bar; a click in
+                                // that same frame must not reopen history over the switcher.
+                                update_history::TOOL_INDEX if self.switcher.is_none() => {
+                                    if self.update_history_opened.take().is_none() {
+                                        self.inbox = None;
+                                        self.pins = None;
+                                        self.threads_popout = None;
+                                        ctx.memory_mut(|mem| mem.close_popup());
+                                        self.update_history_opened = Some(ctx.cumulative_pass_nr());
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -208,6 +244,7 @@ impl RustCord {
                     self.navigate_history(fwd);
                 }
                 if let Some(at) = open_inbox {
+                    self.update_history_opened = None;
                     if self.inbox.take().is_none() {
                         self.inbox = Some((at, None));
                         self.inbox_opened_frame = ctx.cumulative_pass_nr();
@@ -223,12 +260,27 @@ impl RustCord {
                 if d.double_clicked() {
                     ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
                 }
-                // Where you are, centred.
+                // Where you are, centred when possible without covering the controls.
                 // Discord: 14 px medium, a 16 px icon (4 px corners) 8 px before it.
                 if let Some((icon_url, label)) = location {
-                    let galley = ui.painter().layout_no_wrap(label, crate::style::medium(14.0), t.text_normal);
-                    let w = galley.size().x + if icon_url.is_some() { 24.0 } else { 0.0 };
-                    let mut pos = pos2(bar.center().x - w / 2.0, bar.center().y);
+                    let title_rect = drag.shrink2(vec2(4.0, 0.0));
+                    let icon_width = if icon_url.is_some() { 24.0 } else { 0.0 };
+                    let text_width = title_rect.width() - icon_width;
+                    if text_width <= 0.0 {
+                        return;
+                    }
+                    let painter = ui.painter().with_clip_rect(title_rect);
+                    let mut job = egui::text::LayoutJob::simple(
+                        label, crate::style::medium(14.0), t.text_normal, text_width,
+                    );
+                    job.wrap.max_rows = 1;
+                    job.wrap.break_anywhere = true;
+                    let galley = painter.layout_job(job);
+                    let w = galley.size().x + icon_width;
+                    let title_x = (bar.center().x - w / 2.0)
+                        .min(title_rect.right() - w)
+                        .max(title_rect.left());
+                    let mut pos = pos2(title_x, bar.center().y);
                     if let Some(u) = icon_url {
                         let r = Rect::from_center_size(pos2(pos.x + 8.0, pos.y), vec2(16.0, 16.0));
                         if let Some(a) = u.strip_prefix("acronym:") {
@@ -245,7 +297,7 @@ impl RustCord {
                         }
                         pos.x += 24.0;
                     }
-                    ui.painter().galley(pos2(pos.x, pos.y - galley.size().y / 2.0), galley, t.text_normal);
+                    painter.galley(pos2(pos.x, pos.y - galley.size().y / 2.0), galley, t.text_normal);
                 }
             });
         self.resize_edges(ctx);
@@ -400,6 +452,7 @@ impl RustCord {
         self.bot_modal_ui(ctx);
         self.threads_popout_ui(ctx);
         self.inbox_popout(ctx);
+        self.update_history_popout(ctx);
         self.context_menu_ui(ctx);
         self.moderation_ui(ctx);
         self.guild_dialog_ui(ctx);

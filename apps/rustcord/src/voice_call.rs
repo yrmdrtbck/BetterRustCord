@@ -298,6 +298,12 @@ pub struct VoiceUi {
     pub menu_drawn: u64,
 }
 
+impl Default for VoiceUi {
+    fn default() -> Self {
+        Self { prefs: VoicePrefs::default(), devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, menu: None, menu_drawn: 0 }
+    }
+}
+
 impl VoiceUi {
     fn path() -> Option<std::path::PathBuf> {
         directories::ProjectDirs::from("dev", "RustCord", "RustCord").map(|d| d.config_dir().join("voice.json"))
@@ -306,7 +312,7 @@ impl VoiceUi {
     /// Saved preferences, applied to the voice engine at once.
     pub fn load() -> Self {
         let prefs = Self::path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let ui = Self { prefs, devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, menu: None, menu_drawn: 0 };
+        let ui = Self { prefs, ..Self::default() };
         ui.apply();
         ui
     }

@@ -397,6 +397,14 @@ pub struct Backend {
 }
 
 impl Backend {
+    /// Discard commands and produce no events, without starting a worker.
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        let (tx, _) = unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        Self { tx, rx, ctx: Default::default() }
+    }
+
     /// Start the networking thread (before the window: see [`Backend::attach`]).
     pub fn spawn(demo: bool) -> Self {
         let (cmd_tx, cmd_rx) = unbounded_channel();

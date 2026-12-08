@@ -3930,6 +3930,7 @@ impl RustCord {
     }
 
     pub(super) fn open_switcher(&mut self, ctx: &egui::Context) {
+        self.update_history_opened = None;
         super::switcher_input::opened(ctx);
         self.switcher = Some((String::new(), 0));
     }

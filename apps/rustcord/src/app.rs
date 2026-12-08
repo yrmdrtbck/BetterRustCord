@@ -363,6 +363,8 @@ pub struct RustCord {
     /// Recent mentions popout (title bar inbox): anchor + result.
     pub inbox: Option<(Pos2, Option<Result<Vec<Message>, String>>)>,
     pub inbox_opened_frame: u64,
+    /// egui pass that opened the title-bar update history.
+    pub update_history_opened: Option<u64>,
     /// GIF picker: (search text, results for that search).
     pub gif_picker: Option<crate::features::GifPicker>,
     /// Trending GIFs from the last fetch (the picker shows them at once).
@@ -586,38 +588,62 @@ pub fn now_ms() -> u64 {
 }
 
 impl RustCord {
-    pub fn new(cc: &eframe::CreationContext, demo: bool, backend: Backend, launch: Launch) -> Self {
-        backend.attach(cc.egui_ctx.clone());
-        egui_extras::install_image_loaders(&cc.egui_ctx);
-        crate::net_images::NetImages::install(&cc.egui_ctx);
-        crate::net_images::LruTextures::install(&cc.egui_ctx);
-        crate::net_images::FastImages::install(&cc.egui_ctx);
-        crate::video::install(&cc.egui_ctx);
-        crate::emoji::install_text_emoji(&cc.egui_ctx);
-        style::install_fonts(&cc.egui_ctx);
-        style::use_system_scroll_speed(&cc.egui_ctx);
-        crate::spellcheck::install(&cc.egui_ctx);
+    pub fn new(ctx: &egui::Context, demo: bool, backend: Backend, launch: Launch) -> Self {
+        Self::new_inner(ctx, demo, backend, launch, true)
+    }
 
-        let config_dir = directories::ProjectDirs::from("dev", "RustCord", "RustCord")
-            .map(|d| d.config_dir().to_path_buf());
+    /// An in-memory app for egui tests, not a native demo launch.
+    #[cfg(test)]
+    pub(crate) fn new_for_test(ctx: &egui::Context) -> Self {
+        let launch = Launch { accounts: Default::default(), session: None };
+        Self::new_inner(ctx, true, Backend::disconnected(), launch, false)
+    }
+
+    fn new_inner(ctx: &egui::Context, demo: bool, backend: Backend, launch: Launch, native: bool) -> Self {
+        if native {
+            backend.attach(ctx.clone());
+            egui_extras::install_image_loaders(ctx);
+            crate::net_images::NetImages::install(ctx);
+            crate::net_images::LruTextures::install(ctx);
+            crate::net_images::FastImages::install(ctx);
+            crate::video::install(ctx);
+            crate::emoji::install_text_emoji(ctx);
+            style::install_fonts(ctx);
+            style::use_system_scroll_speed(ctx);
+            crate::spellcheck::install(ctx);
+        } else {
+            style::install_bundled_fonts(ctx);
+        }
+
+        let config_dir = if native {
+            directories::ProjectDirs::from("dev", "RustCord", "RustCord").map(|d| d.config_dir().to_path_buf())
+        } else {
+            None
+        };
         let rencord = Rencord::load(config_dir.as_ref().map(|d| d.join("rencord.json")));
         let frequent = crate::features::load_frequent(config_dir.as_deref());
         let blocked_notice = !config_dir.as_ref().is_some_and(|d| d.join("blocked-notice-dismissed").exists());
         let expanded_folders = crate::features::load_open_folders(config_dir.as_deref());
-        let prefs = crate::features::load_prefs(config_dir.as_deref());
-        let last_call = if demo { None } else { crate::ui::voice_notice::load(config_dir.as_deref()) };
-        crate::emoji::set_skin_tone(prefs.skin_tone);
-        crate::features::apply_zoom(&cc.egui_ctx, prefs.zoom);
-        crate::features::apply_prefs(&prefs);
+        let prefs = if native { crate::features::load_prefs(config_dir.as_deref()) } else { Default::default() };
+        let last_call = if native && !demo { crate::ui::voice_notice::load(config_dir.as_deref()) } else { None };
+        if native {
+            crate::emoji::set_skin_tone(prefs.skin_tone);
+            crate::features::apply_zoom(ctx, prefs.zoom);
+            crate::features::apply_prefs(&prefs);
+        }
         let Launch { accounts, session } = launch;
-        let nav = crate::features::load_nav(crate::features::nav_file(session.as_ref().map(|(id, _)| *id)).as_deref());
-        let tray = crate::tray::start(cc.egui_ctx.clone());
+        let nav = if native {
+            crate::features::load_nav(crate::features::nav_file(session.as_ref().map(|(id, _)| *id)).as_deref())
+        } else {
+            None
+        };
+        let tray = if native { crate::tray::start(ctx.clone()) } else { None };
         let tray_usable = tray.is_some();
-        let window_file = crate::window_place::file(demo);
+        let window_file = if native { crate::window_place::file(demo) } else { None };
         let window_place = crate::window_place::load(window_file.as_deref());
 
         let mut app = Self {
-            ctx: cc.egui_ctx.clone(),
+            ctx: ctx.clone(),
             backend,
             demo,
             screen: Screen::Login,
@@ -731,6 +757,7 @@ impl RustCord {
             nav_current: None,
             inbox: None,
             inbox_opened_frame: 0,
+            update_history_opened: None,
             gif_picker: None,
             gif_trending: None,
             api_results: HashMap::new(),
@@ -773,7 +800,7 @@ impl RustCord {
             last_call_saved: last_call,
             call_check: None,
             dismissed_calls: Default::default(),
-            voice_ui: crate::voice_call::VoiceUi::load(),
+            voice_ui: if native { crate::voice_call::VoiceUi::load() } else { Default::default() },
             soundboard: Default::default(),
             rpc_activities: Default::default(),
             rpc_sent: None,
@@ -788,7 +815,7 @@ impl RustCord {
             add_friend_input: String::new(),
             badges_view: None,
             hover_prefetch: None,
-            perf: Perf { on: std::env::var("RUSTCORD_PERF").is_ok(), ..Default::default() },
+            perf: Perf { on: native && std::env::var("RUSTCORD_PERF").is_ok(), ..Default::default() },
             process_viewer: Default::default(),
             request_log: Default::default(),
             spam_warnings: Default::default(),
@@ -815,7 +842,7 @@ impl RustCord {
             laid_out_at: None,
             window_file,
             window_place,
-            updater: crate::updater::Updater::start(&cc.egui_ctx),
+            updater: if native { crate::updater::Updater::start(ctx) } else { None },
             update_confirm: false,
             corners_rounded: false,
             apps_requested: HashSet::new(),
@@ -832,6 +859,11 @@ impl RustCord {
             remove_friend: None,
             profile_invites: Vec::new(),
         };
+
+        if !native {
+            app.apply_theme();
+            return app;
+        }
 
         app.restore_theme();
         log::info!("startup: window up {} ms after start", crate::diagnostics::ms_since_start());
@@ -1187,6 +1219,7 @@ impl RustCord {
         self.bot_modal = None;
         self.open_select = None;
         self.inbox = None;
+        self.update_history_opened = None;
         self.gif_picker = None;
         self.custom_status_dialog = None;
         self.reactions_dialog = None;

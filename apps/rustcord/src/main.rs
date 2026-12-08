@@ -109,7 +109,7 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             #[cfg(target_os = "linux")]
             linux::keep_x_errors_apart(cc);
-            Ok(Box::new(app::RustCord::new(cc, demo, backend, launch)))
+            Ok(Box::new(app::RustCord::new(&cc.egui_ctx, demo, backend, launch)))
         }),
     );
     // No icon left behind in the notification area.

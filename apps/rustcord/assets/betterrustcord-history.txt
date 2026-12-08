@@ -1,0 +1,22 @@
+2026-12-08
+- Added an in-app history of BetterRustCord changes.
+
+2026-12-07
+- Fixed the server’s Mark as Read action so it clears existing unread messages and mentions, including in muted channels, without clearing newer mentions.
+- Added image attachment spoilers: mark images before sending, then reveal or hide them again in chat.
+- Fixed inline GIF animation in direct messages and GIPHY playback on Linux. Hover over a GIF in chat to add or remove it from Favorites using the star.
+- Fixed role names and message highlighting for role mentions, including after reconnecting and when role mentions are suppressed.
+- Rolled back the Spotify listening activity changes and the ability to change attachments on sent messages. Editing message text and marking new image uploads as spoilers are still available.
+
+2026-12-06
+- The voice dock now shows who’s in the call and reports ping sooner after connecting.
+- Hold Shift to show Delete Message on other people’s messages where you have Manage Messages permission.
+- Fixed Ctrl+V image pasting on Linux and cleaned up the cutouts around avatar status badges.
+
+2026-12-05
+- The Quick Switcher (Ctrl+K) now captures typing immediately, supports arrow keys and Enter, shows recent channels, and fits up to six rows before scrolling.
+- Added an Open Chat button to voice channel rows so you can open the chat without joining voice.
+- Added a Delete Message button to your own message toolbar while holding Shift.
+- Added a Hide Members / Show Members toggle for the participant strip while watching a stream, and improved spacing in the voice dock and account panel.
+- Server-specific avatars, banners, avatar decorations, nameplates, and profile effects now appear in their own server without spilling into other servers or DMs.
+- Update checks, downloads, and release links now use BetterRustCord’s releases.
