@@ -1,5 +1,6 @@
 2026-12-08
 - Added an in-app history of BetterRustCord changes.
+- On Linux, Ctrl+V and the composer’s Paste menu now attach JPEG, BMP, and simple WebP clipboard images as well as PNG.
 
 2026-12-07
 - Fixed the server’s Mark as Read action so it clears existing unread messages and mentions, including in muted channels, without clearing newer mentions.

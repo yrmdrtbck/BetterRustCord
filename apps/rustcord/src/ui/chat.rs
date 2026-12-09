@@ -320,6 +320,14 @@ fn char_to_byte(s: &str, ci: usize) -> usize {
     s.char_indices().nth(ci).map_or(s.len(), |(i, _)| i)
 }
 
+#[cfg(target_os = "linux")]
+fn paste_selection(ctx: &egui::Context, id: egui::Id, draft: &str) -> std::ops::Range<usize> {
+    let end = draft.chars().count();
+    TextEdit::load_state(ctx, id).and_then(|state| state.cursor.char_range()).map_or(end..end, |r| {
+        r.primary.index.min(r.secondary.index).min(end)..r.primary.index.max(r.secondary.index).min(end)
+    })
+}
+
 /// The spell checker's red wavy underlines (Chrome's look: a 1 px wave, 4 px
 /// long and 2 px tall, just under the baseline) below each misspelled word.
 fn paint_misspellings(ui: &Ui, out: &egui::text_edit::TextEditOutput, text: &str, ranges: &[std::ops::Range<usize>]) {
@@ -3897,6 +3905,26 @@ impl RustCord {
             if let Some(clip) = crate::clipboard::read_attachments() {
                 ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
                 self.add_clip(ch, clip);
+            } else {
+                #[cfg(target_os = "linux")]
+                {
+                    // egui already captured the native text at the time of
+                    // Ctrl+V. Hold it until the alternate-image result; never
+                    // re-read the clipboard for a delayed fallback.
+                    let mut pastes = Vec::new();
+                    ui.input_mut(|i| i.events.retain_mut(|e| match e {
+                        egui::Event::Paste(text) => { pastes.push(std::mem::take(text)); false }
+                        _ => true,
+                    }));
+                    let selection = paste_selection(ui.ctx(), id, &draft);
+                    let mut rejected = false;
+                    for text in pastes {
+                        rejected |= !self.compose.alternate_paste.start(ui.ctx(), ch, &draft, selection.clone(), Some(&text));
+                    }
+                    if rejected {
+                        self.toast("Clipboard is busy. Please paste again.", true);
+                    }
+                }
             }
         }
         // An emoji is one thing to the keyboard, like Discord: Backspace / Delete
@@ -4178,7 +4206,7 @@ impl RustCord {
             });
             ui.memory_mut(|m| m.request_focus(id));
         }
-        self.composer_menu(ui.ctx(), ch, id, &mut draft);
+        let menu_interaction = self.composer_menu(ui.ctx(), ch, id, &mut draft);
         if let Some(shapes) = super::theme_surface_shapes(ui.ctx(), composer_frame, 8.0, super::surface::PANEL, &t) {
             ui.painter().set(bg_slot, egui::Shape::Vec(shapes));
         }
@@ -4224,6 +4252,40 @@ impl RustCord {
                 self.send_message(ch, text);
             }
         }
+        // Clicking outside the composer also invalidates a delayed paste.
+        let pressed_off = !menu_interaction && ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !composer_frame.contains(p)));
+        #[cfg(target_os = "linux")]
+        if self.compose.alternate_paste.is_pending() {
+            let ctx = ui.ctx();
+            let selection = paste_selection(ctx, id, &draft);
+            let menu_open = self.compose.text_menu.is_some_and(|(menu_ch, ..)| menu_ch == ch);
+            let active = !send
+                && !pressed_off
+                && self.current_channel == Some(ch)
+                && self.switcher.is_none()
+                && !self.settings_open
+                && (menu_open || ctx.memory(|m| m.has_focus(id)))
+                && ctx.input(|i| i.focused && !i.key_pressed(Key::Escape));
+            let mut fallback = String::new();
+            for clip in self.compose.alternate_paste.settle(ctx.cumulative_pass_nr(), ch, active, menu_open, &draft, &selection) {
+                match clip {
+                    crate::clipboard::Clip::Text(text) => fallback.push_str(&text),
+                    clip => { self.add_clip(ch, clip); ctx.request_repaint(); }
+                }
+            }
+            if !fallback.is_empty() {
+                let byte = char_to_byte(&draft, selection.start)..char_to_byte(&draft, selection.end);
+                draft.replace_range(byte, &fallback);
+                let caret = selection.start + fallback.chars().count();
+                let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
+                state.store(ctx, id);
+                if !draft.trim().is_empty() {
+                    self.maybe_send_typing(ch);
+                }
+                ctx.request_repaint();
+            }
+        }
         self.drafts.insert(ch, draft);
         if let Some(i) = remove {
             self.remove_upload(ch, i);
@@ -4264,7 +4326,6 @@ impl RustCord {
 
         // Clicking anywhere off the message box lets go of it: it stops taking what
         // you type until you click it again or open another channel.
-        let pressed_off = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !composer_frame.contains(p)));
         if pressed_off {
             self.compose.blurred = Some(ch);
             ui.memory_mut(|m| {
@@ -4343,10 +4404,10 @@ impl RustCord {
 
     /// The message box's right-click menu: Cut and Copy (with a selection)
     /// and Paste (text at the caret; files or a picture become uploads).
-    fn composer_menu(&mut self, ctx: &egui::Context, ch: Id, id: egui::Id, draft: &mut String) {
-        let Some((menu_ch, pos, opened)) = self.compose.text_menu else { return };
+    fn composer_menu(&mut self, ctx: &egui::Context, ch: Id, id: egui::Id, draft: &mut String) -> bool {
+        let Some((menu_ch, pos, opened)) = self.compose.text_menu else { return false };
         if menu_ch != ch {
-            return;
+            return false;
         }
         let t = self.theme.clone();
         let state = TextEdit::load_state(ctx, id);
@@ -4445,14 +4506,31 @@ impl RustCord {
                     caret = Some(before + fix.chars().count());
                 }
             }
-            Some(_) => match crate::clipboard::read() {
-                Some(crate::clipboard::Clip::Text(text)) => {
-                    draft.replace_range(ba..bb, &text);
-                    caret = Some(a + text.chars().count());
+            Some(_) => {
+                let clip = crate::clipboard::read();
+                #[cfg(target_os = "linux")]
+                let clip = match clip {
+                    Some(crate::clipboard::Clip::Text(_)) | None => {
+                        let text = match &clip {
+                            Some(crate::clipboard::Clip::Text(text)) => Some(text.as_str()),
+                            _ => None,
+                        };
+                        if !self.compose.alternate_paste.start(ctx, ch, draft, a..b, text) {
+                            self.toast("Clipboard is busy. Please paste again.", true);
+                        }
+                        None
+                    }
+                    other => other,
+                };
+                match clip {
+                    Some(crate::clipboard::Clip::Text(text)) => {
+                        draft.replace_range(ba..bb, &text);
+                        caret = Some(a + text.chars().count());
+                    }
+                    Some(clip) => self.add_clip(ch, clip),
+                    None => {}
                 }
-                Some(clip) => self.add_clip(ch, clip),
-                None => {}
-            },
+            }
             None => {}
         }
         if let Some(c) = caret {
@@ -4467,6 +4545,7 @@ impl RustCord {
             ctx.memory_mut(|m| m.request_focus(id));
             ctx.request_repaint();
         }
+        choice.is_some() || ctx.input(|i| i.pointer.interact_pos().is_some_and(|p| area.response.rect.contains(p)))
     }
 
     pub fn context_menu_ui(&mut self, ctx: &egui::Context) {

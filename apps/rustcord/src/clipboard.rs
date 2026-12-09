@@ -17,23 +17,40 @@ pub enum Clip {
 /// The clipboard's contents, files and pictures first (Discord uploads
 /// those rather than pasting any text that came with them).
 pub fn read() -> Option<Clip> {
-    let mut cb = arboard::Clipboard::new().ok()?;
-    if let Ok(files) = cb.get().file_list() {
-        if !files.is_empty() {
-            return Some(Clip::Files(files));
-        }
-    }
-    if let Ok(img) = cb.get_image() {
-        if let Some(png) = encode_png(img.width, img.height, img.bytes.into_owned()) {
-            return Some(Clip::Image(png));
-        }
-    }
-    cb.get_text().ok().filter(|t| !t.is_empty()).map(|t| Clip::Text(t.replace("\r\n", "\n")))
+    let mut cb = arboard::Clipboard::new().ok();
+    attachments(cb.as_mut()).or_else(|| {
+        cb?.get_text().ok().filter(|t| !t.is_empty()).map(|t| Clip::Text(t.replace("\r\n", "\n")))
+    })
 }
 
 /// Just the attachments (files / a picture), or None for text or nothing.
 pub fn read_attachments() -> Option<Clip> {
-    read().filter(|c| !matches!(c, Clip::Text(_)))
+    attachments(arboard::Clipboard::new().ok().as_mut())
+}
+
+#[cfg(target_os = "linux")]
+mod x11;
+#[cfg(target_os = "linux")]
+mod alternate;
+#[cfg(target_os = "linux")]
+pub use alternate::AlternatePaste;
+
+fn attachments(cb: Option<&mut arboard::Clipboard>) -> Option<Clip> {
+    if let Some(cb) = cb {
+        if let Ok(files) = cb.get().file_list() {
+            if !files.is_empty() {
+                return Some(Clip::Files(files));
+            }
+        }
+        // Keep standard PNG on the established native path, without probing
+        // for alternate X11 targets when it succeeds.
+        if let Ok(img) = cb.get_image() {
+            if let Some(png) = encode_png(img.width, img.height, img.bytes.into_owned()) {
+                return Some(Clip::Image(png));
+            }
+        }
+    }
+    None
 }
 
 fn encode_png(width: usize, height: usize, rgba: Vec<u8>) -> Option<Vec<u8>> {

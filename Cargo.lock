@@ -5586,6 +5586,7 @@ dependencies = [
  "windows-sys 0.59.0",
  "winit",
  "wry",
+ "x11rb",
 ]
 
 [[package]]

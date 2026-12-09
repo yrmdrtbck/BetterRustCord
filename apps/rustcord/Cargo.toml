@@ -64,6 +64,10 @@ ksni = { version = "0.3", features = ["blocking"] }
 # The embedded web pages are WebKitGTK views there: GTK is started and pumped
 # by src/linux.rs. The version wry 0.57 uses.
 gtk = "0.18"
+# Some X11 clipboard owners offer BMP instead of PNG.
+image = { version = "0.25", default-features = false, features = ["bmp"] }
+# Bounded alternate-format clipboard reads; already used by arboard and winit.
+x11rb = "0.13"
 # The window's X connection and winit's Xlib error hook (src/linux.rs): the
 # versions eframe 0.29 uses.
 winit = { version = "0.30", default-features = false, features = ["x11", "rwh_06"] }

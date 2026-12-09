@@ -1354,6 +1354,8 @@ impl RustCord {
         self.api_results.remove("spotify:playlists");
         self.conn = ConnState::Offline;
         self.current_guild = None;
+        #[cfg(target_os = "linux")]
+        self.compose.alternate_paste.cancel();
         self.current_channel = None;
         self.last_channel.clear();
         self.channel_scroll.clear();
@@ -2148,6 +2150,8 @@ impl RustCord {
 
     pub fn select_channel(&mut self, channel: Option<Id>) {
         if self.current_channel != channel {
+            #[cfg(target_os = "linux")]
+            self.compose.alternate_paste.cancel();
             // Image spoiler reveals are local to the current channel visit.
             self.revealed_attachments.clear();
             // Back where you were in that chat, if you'd scrolled up in it.
@@ -4159,6 +4163,8 @@ impl eframe::App for RustCord {
             Screen::Login => self.login_ui(ctx),
             Screen::Main => self.main_ui(ctx),
         }
+        #[cfg(target_os = "linux")]
+        self.compose.alternate_paste.finish_pass(ctx.cumulative_pass_nr());
         // Games the profile cards drew but RustCord doesn't know yet.
         let wanted: Vec<Id> = self.apps_wanted.borrow_mut().drain().filter(|id| self.apps_requested.insert(*id)).collect();
         if !wanted.is_empty() {

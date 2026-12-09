@@ -87,6 +87,8 @@ pub struct ComposeTools {
     pub text_menu_word: Option<(std::ops::Range<usize>, String)>,
     /// Ctrl+V went down this frame (see `crate::clipboard`).
     pub paste_key: bool,
+    #[cfg(target_os = "linux")]
+    pub alternate_paste: crate::clipboard::AlternatePaste,
     pub poll: Option<PollDraft>,
     pub new_thread: Option<ThreadDraft>,
     /// The composer's next message goes out at this time instead of now.
