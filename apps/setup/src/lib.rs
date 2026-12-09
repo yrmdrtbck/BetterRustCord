@@ -16,7 +16,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFre
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Controls::{
@@ -51,6 +51,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub struct Options {
     /// `/S`: no questions, no messages (for scripts).
     pub silent: bool,
+    /// App-invoked updates must not fall through to a fresh install or repair.
+    pub managed_update: bool,
     /// `--dir <folder>`: install somewhere other than the default.
     pub dir: Option<PathBuf>,
     /// `--no-desktop`: no desktop shortcut.
@@ -68,11 +70,12 @@ pub struct Options {
 
 impl Options {
     pub fn from_args() -> Self {
-        let mut o = Self { silent: false, dir: None, no_desktop: false, no_launch: false, auto_update: None, delete_data: false, remove: None };
+        let mut o = Self { silent: false, managed_update: false, dir: None, no_desktop: false, no_launch: false, auto_update: None, delete_data: false, remove: None };
         let mut args = std::env::args().skip(1);
         while let Some(a) = args.next() {
             match a.to_ascii_lowercase().as_str() {
                 "/s" | "-s" | "--silent" => o.silent = true,
+                "--managed-update" => o.managed_update = true,
                 "--dir" => o.dir = args.next().map(|d| absolute(Path::new(&d))),
                 "--no-desktop" => o.no_desktop = true,
                 "--no-launch" => o.no_launch = true,
@@ -203,6 +206,23 @@ pub fn register_uninstaller(dir: &Path, size_kb: u32) -> Result<(), String> {
     result
 }
 
+/// Best-effort display metadata only: never recreate an absent uninstall key
+/// or rewrite path/command values as part of replacing the executable.
+pub fn refresh_installed_version(dir: &Path) {
+    if !is_registered_dir(dir) {
+        return;
+    }
+    let version: Vec<u8> = VERSION.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect();
+    let mut key = HKEY::default();
+    // SAFETY: opens only the user's RustCord uninstall key, then closes it.
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(UNINSTALL_KEY), 0, KEY_SET_VALUE, &mut key).is_ok() {
+            let _ = set_value(key, "DisplayVersion", REG_SZ, &version);
+            let _ = RegCloseKey(key);
+        }
+    }
+}
+
 pub fn unregister_uninstaller() {
     // SAFETY: removes only RustCord's own key.
     unsafe {
@@ -255,6 +275,16 @@ fn registered(value: &str) -> Option<String> {
 /// installed last, if it was.
 pub fn registered_dir() -> Option<PathBuf> {
     registered("InstallLocation").map(PathBuf::from)
+}
+
+/// Also recognize equivalent paths (for example a long-path prefix or alias).
+pub fn is_registered_dir(dir: &Path) -> bool {
+    registered_dir().is_some_and(|registered| {
+        same_path(&registered, dir) || match (std::fs::canonicalize(registered), std::fs::canonicalize(dir)) {
+            (Ok(registered), Ok(dir)) => same_path(&registered, &dir),
+            _ => false,
+        }
+    })
 }
 
 /// The version installed in `dir`, when the Installed apps entry is about

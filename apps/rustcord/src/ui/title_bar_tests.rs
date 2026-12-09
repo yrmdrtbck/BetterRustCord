@@ -117,6 +117,55 @@ fn history_control_next_to_inbox_toggles_the_popout() {
 }
 
 #[test]
+fn published_commit_button_is_left_of_history_and_requests_only_its_commit() {
+    let mut bar = TitleBar::new();
+    let sha = "b".repeat(40);
+    let (updater, commands) = crate::updater::Updater::for_test(crate::updater::Status::Available {
+        sha: sha.clone(), version: "0.4.43".into(),
+    });
+    bar.app.updater = Some(updater);
+    bar.frame(vec![]);
+    bar.ctx.set_zoom_factor(2.0);
+    bar.frame(vec![]);
+    let output = bar.frame(vec![]);
+    let button = bar.midpoint(egui::Id::new("title_update"));
+    assert_eq!(button, bar.history_button() - vec2(32.0, 0.0));
+    let rect = bar.ctx.read_response(egui::Id::new("title_update")).unwrap().rect;
+    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if t.galley.text() == "Friends" && t.pos.x + t.galley.size().x < rect.left())));
+    assert!(commands.try_recv().is_err());
+    bar.click(button);
+    assert_eq!(commands.try_recv().unwrap(), crate::updater::Request::Install(sha));
+    assert!(!bar.app.update_confirm);
+}
+
+#[test]
+fn installed_commit_restart_asks_once_during_voice_and_can_be_reopened() {
+    use crate::updater::{Status, Updater};
+    let mut bar = TitleBar::new();
+    bar.app.voice = Some(crate::voice_call::VoiceSession {
+        guild: None, channel: discord::Id(42), gen: 1, joined_at: std::time::Instant::now(), attempt: 0,
+        rejoin: None, leave_pending: false, up_since: None, session_id: None, server: None,
+        started: true, connected: true, ping: None, speaking: Default::default(), pings: Default::default(),
+        stats_open: false, connected_at: None, phase: "Connected", gateway_session: None, bitrate_sent: None,
+    });
+    let (updater, _commands) = Updater::for_test(Status::RestartPending("0.4.43".into()));
+    bar.app.updater = Some(updater);
+    bar.app.finish_update(&bar.ctx);
+    assert!(bar.app.update_confirm);
+    assert!(matches!(bar.app.updater.as_ref().unwrap().status(), Status::Ready(_)));
+
+    // Cancel/close the modal without restarting; the next frame doesn't retry.
+    bar.app.update_confirm = false;
+    bar.app.finish_update(&bar.ctx);
+    assert!(!bar.app.update_confirm);
+    bar.frame(vec![]);
+    bar.click(bar.midpoint(egui::Id::new("title_update")));
+    assert!(bar.app.update_confirm);
+    assert!(bar.app.voice.is_some());
+}
+
+#[test]
 fn friends_title_leaves_history_button_clear_at_max_zoom() {
     let mut bar = TitleBar::new();
     bar.frame(vec![]);

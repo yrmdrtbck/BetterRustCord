@@ -1,6 +1,5 @@
-//! The update that is ready (see `crate::updater`): Discord's green download
-//! button in the title bar ("Update Ready!") restarts into it, after Discord's
-//! "Briefly leave voice?" when you're in a call.
+//! The green title-bar update button starts a download or restarts into an
+//! installed update. Restarting keeps the existing voice confirmation.
 
 use crate::app::RustCord;
 use crate::style::{icon, icon_font, medium, overlay, rgba};
@@ -14,8 +13,6 @@ const CRITICAL_HOVER: Color32 = Color32::from_rgb(0xa9, 0x23, 0x2e);
 
 /// Discord's strings (its desktop app's, in its web client), with RustCord
 /// for Discord.
-pub const READY: &str = "Update Ready!";
-pub const DOWNLOADING: &str = "Downloading Update";
 const LEAVE_TITLE: &str = "Briefly leave voice?";
 const LEAVE_BODY: &str = "Updating RustCord while in a voice channel will cause you to leave briefly. You\u{2019}re probably going to update anyway but, you know, just warning you.";
 const LEAVE_CONFIRM: &str = "Update anyway!";
@@ -25,8 +22,29 @@ fn strong(size: f32) -> FontId {
 }
 
 impl RustCord {
-    /// The title bar button or Settings' "Restart": restart into the update,
-    /// asking first during a call.
+    pub(super) fn activate_update(&mut self, ctx: &egui::Context, status: &crate::updater::Status) {
+        use crate::updater::Status;
+        match status {
+            Status::Available { sha, .. } => {
+                if let Some(updater) = &self.updater {
+                    updater.request_install(sha.clone());
+                }
+            }
+            Status::Ready(_) => self.install_update(ctx),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn finish_update(&mut self, ctx: &egui::Context) {
+        if let Some(error) = self.updater.as_ref().and_then(|updater| updater.take_install_error()) {
+            self.toast(error, true);
+        }
+        if self.updater.as_ref().is_some_and(|updater| updater.take_restart()) {
+            self.install_update(ctx);
+        }
+    }
+
+    /// Restart into the installed update, asking first during a call.
     pub fn install_update(&mut self, ctx: &egui::Context) {
         if self.voice.is_some() || self.go_live.is_some() || !self.watching.is_empty() {
             self.update_confirm = true;

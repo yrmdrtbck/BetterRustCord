@@ -10,6 +10,9 @@
 //! version starts the next time RustCord does.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(any(test, all(windows, has_payload)))]
+mod managed;
+
 #[cfg(not(windows))]
 fn main() {
     eprintln!("RustCord's installer is for Windows.");
@@ -24,10 +27,14 @@ fn main() {
 #[cfg(all(windows, has_payload))]
 mod setup {
     use rustcord_setup::*;
-    use std::io::{Read, Write};
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, Read, Write};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::{MoveFileW, FILE_FLAG_DELETE_ON_CLOSE};
 
     /// The programs to install, gzip-compressed by rustcord-pack.
     const RUSTCORD_GZ: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/release/rustcord.exe.gz"));
@@ -52,35 +59,37 @@ mod setup {
         result: Mutex<Option<Result<(), Failure>>>,
     }
 
-    /// Unpack `gz` to `path`, moving the job's progress from `from` to `to`.
-    /// The file is written next to `path` first and swapped in when complete,
-    /// so a failure leaves the installed one as it was. A file that is in use
-    /// (RustCord is running) can't be replaced but can be renamed: it is moved
-    /// aside as `.old` and cleaned up by a later install.
+    /// Validate and write the entire payload before doing anything to its destination.
+    fn stage_payload(gz: &[u8], file: &mut File, job: &Job, (from, to): (u32, u32), cancellable: bool, path: &Path) -> Result<(), Failure> {
+        let failed = |e| Failure::Error(format!("Couldn't write {}: {e}", path.display()));
+        let total = unpacked_len(gz).max(1);
+        let mut source = flate2::read::GzDecoder::new(gz);
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut done = 0u64;
+        loop {
+            if cancellable && job.cancel.load(Ordering::Relaxed) {
+                return Err(Failure::Cancelled);
+            }
+            // A damaged installer shows up here: gzip carries a checksum.
+            let n = source.read(&mut buf).map_err(|e| Failure::Error(format!("This installer is damaged ({e}). Download it again.")))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(failed)?;
+            done += n as u64;
+            job.progress.store(from + ((to - from) as u64 * done.min(total) / total) as u32, Ordering::Relaxed);
+        }
+        file.sync_all().map_err(failed)
+    }
+
+    /// Full-install path (new installs and repairs), not a managed update.
+    /// Unpack beside `path` first; once complete replace the destination.
     fn unpack(gz: &[u8], path: &Path, job: &Job, (from, to): (u32, u32), cancellable: bool) -> Result<(), Failure> {
         let failed = |e: std::io::Error| Failure::Error(format!("Couldn't write {}: {e}", path.display()));
         let new = path.with_extension("new");
-        let write = || -> Result<(), Failure> {
-            let total = unpacked_len(gz).max(1);
-            let mut source = flate2::read::GzDecoder::new(gz);
-            let mut file = std::fs::File::create(&new).map_err(failed)?;
-            let mut buf = vec![0u8; 256 * 1024];
-            let mut done = 0u64;
-            loop {
-                if cancellable && job.cancel.load(Ordering::Relaxed) {
-                    return Err(Failure::Cancelled);
-                }
-                // (A damaged installer shows up here: gzip carries a checksum.)
-                let n = source.read(&mut buf).map_err(|e| Failure::Error(format!("This installer is damaged ({e}). Download it again.")))?;
-                if n == 0 {
-                    break;
-                }
-                file.write_all(&buf[..n]).map_err(failed)?;
-                done += n as u64;
-                job.progress.store(from + ((to - from) as u64 * done.min(total) / total) as u32, Ordering::Relaxed);
-            }
-            file.flush().map_err(failed)
-        };
+        let mut file = File::create(&new).map_err(failed)?;
+        let written = stage_payload(gz, &mut file, job, (from, to), cancellable, path);
+        drop(file);
         let swap = || -> std::io::Result<()> {
             let old = path.with_extension("old");
             let _ = std::fs::remove_file(&old);
@@ -89,34 +98,94 @@ mod setup {
             }
             std::fs::rename(&new, path)
         };
-        let result = write().and_then(|()| swap().map_err(failed));
+        let result = written.and_then(|()| swap().map_err(failed));
         if result.is_err() {
             let _ = std::fs::remove_file(&new);
         }
         result
     }
 
-    fn install(dir: &Path, desktop: bool, close_rustcord: bool, job: &Job) -> Result<(), Failure> {
+    fn move_new(src: &Path, dst: &Path) -> io::Result<()> {
+        // SAFETY: NUL-terminated paths on the same volume. MoveFileW won't
+        // replace an existing destination, including during recovery.
+        unsafe { MoveFileW(&HSTRING::from(src.as_os_str()), &HSTRING::from(dst.as_os_str())) }
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    fn managed_update(dir: &Path, desktop: bool, job: &Job) -> Result<(), Failure> {
+        // The existing uninstaller, shortcuts and registration still point to
+        // the same paths. Leave that integration in place rather than risking
+        // a partial rewrite. Display-only metadata and the optional desktop
+        // link can be refreshed after the sole required commit, best-effort.
+        let folder = fs::canonicalize(dir).map_err(|e| Failure::Error(format!("Couldn't resolve the installation folder: {e}")))?;
+        let exe = folder.join(EXE);
+        let incoming = folder.join(format!("rustcord-setup-{}.new", std::process::id()));
+        let mut file = File::create_new(&incoming).map_err(|e| Failure::Error(format!("Couldn't stage the update: {e}")))?;
+        let result = stage_payload(RUSTCORD_GZ, &mut file, job, (0, 980), true, &exe);
+        drop(file);
+        let result = result.and_then(|()| {
+            if job.cancel.load(Ordering::Relaxed) {
+                return Err(Failure::Cancelled);
+            }
+            let backup = exe.with_extension("old");
+            // Only Setup cleans up a retired executable, with the install
+            // lock held and the current executable in place. If cleanup is
+            // blocked, the no-clobber fallback still cannot reuse that file.
+            if exe.is_file() {
+                let _ = fs::remove_file(&backup);
+            }
+            super::managed::commit_app(&incoming, &exe, &backup, |src, dst| fs::rename(src, dst), move_new).map_err(Failure::Error)
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(&incoming);
+        }
+        result?;
+        refresh_installed_version(dir);
+        if desktop {
+            add_desktop_shortcut(&dir.join(EXE));
+        }
+        refresh_icons();
+        job.progress.store(1000, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn add_desktop_shortcut(exe: &Path) {
+        // A locked-down Desktop (e.g. Controlled Folder Access) isn't fatal.
+        if let Some(link) = desktop_link() {
+            let _ = create_shortcut(&link, exe);
+        }
+    }
+
+    fn install(dir: &Path, desktop: bool, close_rustcord: bool, require_managed: bool, job: &Job) -> Result<(), Failure> {
+        if require_managed && !is_registered_dir(dir) {
+            return Err(Failure::Error("This folder isn't the registered RustCord installation.".into()));
+        }
+        fs::create_dir_all(dir).map_err(|e| Failure::Error(format!("Couldn't create {}: {e}", dir.display())))?;
+        // Serialize installers touching this folder. Windows releases the file
+        // and removes the lock on process exit, including abnormal exit.
+        let lock = OpenOptions::new().write(true).create_new(true).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+            .open(dir.join("rustcord-setup.lock")).map_err(|e| Failure::Error(format!("Couldn't lock the installation folder: {e}")))?;
+        let exe = dir.join(EXE);
+        let managed = is_registered_dir(dir) && exe.is_file() && dir.join(UNINSTALLER).is_file();
+        if require_managed && !managed {
+            return Err(Failure::Error("The registered RustCord installation is incomplete. Run Setup to repair it.".into()));
+        }
+        if close_rustcord {
+            close_running(dir);
+        }
+        if managed {
+            // Silent updates leave both existing shortcuts alone.
+            return managed_update(dir, desktop && close_rustcord, job);
+        }
         let updating = dir.join(EXE).exists();
         let result = (|| {
-            std::fs::create_dir_all(dir).map_err(|e| Failure::Error(format!("Couldn't create {}: {e}", dir.display())))?;
-            if close_rustcord {
-                // (If it won't close, its file is moved aside instead.)
-                close_running(dir);
-            }
-            let exe = dir.join(EXE);
             unpack(RUSTCORD_GZ, &exe, job, (0, 950), true)?;
             unpack(UNINSTALL_GZ, &dir.join(UNINSTALLER), job, (950, 980), false)?;
 
             let start = start_menu_link().ok_or(Failure::Error("Couldn't find the Start menu folder.".into()))?;
             create_shortcut(&start, &exe).map_err(|e| Failure::Error(format!("Couldn't create the Start menu shortcut: {e}")))?;
             if desktop {
-                // An extra, not part of the install: a desktop that can't be
-                // written to (Controlled Folder Access blocks unsigned
-                // programs) mustn't undo the rest.
-                if let Some(link) = desktop_link() {
-                    let _ = create_shortcut(&link, &exe);
-                }
+                add_desktop_shortcut(&exe);
             }
             let size_kb = ((unpacked_len(RUSTCORD_GZ) + unpacked_len(UNINSTALL_GZ)) / 1024) as u32;
             register_uninstaller(dir, size_kb).map_err(|e| Failure::Error(format!("Couldn't add RustCord to Installed apps: {e}")))?;
@@ -133,6 +202,7 @@ mod setup {
             if let Some(link) = start_menu_link() {
                 let _ = std::fs::remove_file(link);
             }
+            drop(lock);
             let _ = std::fs::remove_dir(dir);
         }
         result
@@ -211,7 +281,7 @@ RustCord is open: it is closed first." };
                     let (dir, desktop, worker) = (self.dir.clone(), self.desktop, job.clone());
                     std::thread::spawn(move || {
                         init_com();
-                        let result = install(&dir, desktop, true, &worker);
+                        let result = install(&dir, desktop, true, false, &worker);
                         *worker.result.lock().unwrap() = Some(result);
                     });
                     self.stage = Stage::Installing(job);
@@ -277,6 +347,9 @@ RustCord is open: it is closed first." };
     pub fn main() {
         system_dlls_only();
         let opts = Options::from_args();
+        if opts.managed_update && (!opts.silent || opts.dir.is_none()) {
+            std::process::exit(2);
+        }
         init_com();
         // Where it goes: where the script says, else where it already is, else the usual place.
         let installed = registered_dir().filter(|d| d.join(EXE).exists());
@@ -288,10 +361,10 @@ RustCord is open: it is closed first." };
         };
         let updating = dir.join(EXE).exists();
         // An update doesn't bring back a desktop shortcut that was deleted.
-        let desktop = !opts.no_desktop && (!updating || desktop_link().is_some_and(|l| l.exists()));
+        let desktop = !opts.managed_update && !opts.no_desktop && (!updating || desktop_link().is_some_and(|l| l.exists()));
         if opts.silent {
             // (RustCord's own updates come this way: what was chosen before is kept.)
-            let installed = install(&dir, desktop, false, &Job::default());
+            let installed = install(&dir, desktop, false, opts.managed_update, &Job::default());
             if let (Ok(()), Some(on)) = (&installed, opts.auto_update) {
                 let _ = set_auto_update(on);
             }

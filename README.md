@@ -2,7 +2,7 @@
 
 <img src="apps/rustcord/assets/rustcord.svg" width="128" alt="RustCord logo">
 
-# RustCord
+# BetterRustCord
 
 **A lightweight, native Discord client for Windows, Linux and macOS, written in Rust.**<br>
 No Electron, no browser engine: one small program that looks and feels like Discord.
@@ -17,9 +17,9 @@ No Electron, no browser engine: one small program that looks and feels like Disc
 <a href="#architecture">🏗️ Architecture</a> •
 <a href="#faq">❓ FAQ</a>
 
-[![Release](https://img.shields.io/github/v/release/VRonGitHub/RustCord?label=release&color=5865F2)](https://github.com/VRonGitHub/RustCord/releases)
-[![Downloads](https://img.shields.io/github/downloads/VRonGitHub/RustCord/total?color=3ba55c)](https://github.com/VRonGitHub/RustCord/releases)
-[![Stars](https://img.shields.io/github/stars/VRonGitHub/RustCord?color=f0b232)](https://github.com/VRonGitHub/RustCord/stargazers)
+[BetterRustCord Releases](https://github.com/yrmdrtbck/BetterRustCord/releases) •
+[Upstream RustCord Releases](https://github.com/VRonGitHub/RustCord/releases)
+[![Upstream stars](https://img.shields.io/github/stars/VRonGitHub/RustCord?label=upstream%20stars&color=f0b232)](https://github.com/VRonGitHub/RustCord/stargazers)
 ![Rust](https://img.shields.io/badge/rust-1.88%2B-dea584?logo=rust)
 ![UI](https://img.shields.io/badge/ui-egui%20%2F%20OpenGL-e67e22)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS%20(experimental)-0078d6)
@@ -36,7 +36,34 @@ No Electron, no browser engine: one small program that looks and feels like Disc
 <a id="downloads"></a>
 ## 📦 Downloads
 
-Everything is on the [Releases](https://github.com/VRonGitHub/RustCord/releases) page.
+### BetterRustCord Windows commit builds
+
+The commit channel is opt-in and publication is disabled by default. Once a build is
+published, find it on the fork's [Releases page](https://github.com/yrmdrtbck/BetterRustCord/releases)
+under a `build-<full commit SHA>` **Pre-release**. Don't use the **Latest** release link:
+commit builds are never marked latest. If there's no suitable Windows prerelease, wait
+for one to be published.
+
+**One-time install:** Older BetterRustCord installs check only for the latest stable
+release and won't discover these prereleases, even with **Check for Updates**. On the
+fork's prerelease page, download both `RustCordSetup-<version>.exe` and its matching
+`RustCordSetup-<version>.exe.sha256` from **Assets** (not the source archives). Verify
+that `(Get-FileHash -Algorithm SHA256 .\RustCordSetup-<version>.exe).Hash` matches the hash
+in the sidecar, ignoring case. Quit RustCord, including its tray process, then run the
+verified installer over the existing BetterRustCord install. You don't need to uninstall
+first; installing in place keeps your settings and login.
+
+After that, **Settings → About → Updates** checks for a verified build of the fork's
+current `main` commit. It can offer that build if the commit is newer in Git history,
+even when the version number hasn't changed. **Check for builds automatically** only
+checks for builds; the app won't download or install one until you choose **Download and Install**.
+See the [Windows build rollout guide](.github/scripts/README-windows-build.md) for the
+requirements before publication can be enabled.
+
+### Upstream RustCord downloads
+
+The platform downloads below are from [upstream RustCord](https://github.com/VRonGitHub/RustCord/releases),
+not the BetterRustCord commit channel.
 
 **Windows:** run **`RustCordSetup-<version>.exe`**. Windows 10 (1903 or newer) or Windows 11; no
 administrator rights needed.
@@ -141,8 +168,8 @@ RustCord builds on Windows with the MSVC toolchain.
 **2. Get the code and run it:**
 
 ```powershell
-git clone https://github.com/VRonGitHub/RustCord.git
-cd RustCord
+git clone https://github.com/yrmdrtbck/BetterRustCord.git
+cd BetterRustCord
 cargo run --release -- --demo   # demo with simulated servers, no account needed
 cargo run --release             # log in with your Discord account
 ```
@@ -364,9 +391,10 @@ are declared with `SettingDef::{bool, text, select}` and RustCord draws their UI
   your user ID, which is what the RustCord badge is made from, and asks about the profiles you
   open in the same form. The registry stores no IDs, but anyone who already knows an ID can ask
   whether that person uses RustCord and when they were last seen.
-- GitHub (api.github.com and its release downloads), for automatic updates: an installed
-  RustCord on Windows asks for the latest release a minute after it starts and every 6 hours,
-  unless you turn them off in Settings → About. It sends nothing about you or your account.
+- GitHub (api.github.com and its release downloads), for Windows update checks and downloads.
+  Installed commit builds check the fork's `main` branch and only download on request; older
+  version-based installs check for the latest stable release. Turn off automatic checks in
+  Settings → About. The updater sends nothing about you or your account.
 
 </details>
 
@@ -378,11 +406,12 @@ It installs for your Windows account only, without administrator rights, into
 an entry in **Settings → Apps → Installed apps**. A newer installer updates RustCord in place
 and keeps your settings and login; it warns before replacing a newer version with an older one.
 
-Its last page asks whether to **keep RustCord up to date automatically** (ticked by default; also
-under **Settings → About**). An installed RustCord then looks for a new release on GitHub a minute
-after it starts and every 6 hours, downloads its installer, checks it against the published
-SHA-256 and installs it silently for the next start; a green **Update Ready!** button in the title
-bar restarts into it.
+Its last page asks whether to **keep RustCord up to date automatically** (ticked by default).
+On a BetterRustCord commit build, this enables automatic checks, not automatic downloads or
+installs. After you select **Download and Install**, the app verifies the download before running
+the installer and then asks before interrupting an active call or stream. Older version-based
+installs can still download and stage a stable release automatically, with an **Update Ready!**
+button to restart into it.
 
 Uninstalling removes the program, its shortcuts and its Installed apps entry. Your settings and
 login stay unless you tick **Also delete my settings, cache and saved login**.

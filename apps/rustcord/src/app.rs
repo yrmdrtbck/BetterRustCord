@@ -1160,7 +1160,11 @@ impl RustCord {
             cmd.args(args).env_remove("RUSTCORD_KEEP_OTHERS");
             match cmd.spawn() {
                 Ok(_) => log::info!("tray: restarting"),
-                Err(e) => log::warn!("tray: couldn't restart: {e}"),
+                Err(e) => {
+                    log::warn!("tray: couldn't restart: {e}");
+                    self.toast("Couldn't restart RustCord.", true);
+                    return;
+                }
             }
         }
         self.quit(ctx);
@@ -4195,6 +4199,8 @@ impl eframe::App for RustCord {
         self.manage_captcha(ctx, frame);
         self.manage_players(ctx, frame);
         self.settings_window(ctx);
+        self.finish_update(ctx);
+        self.update_confirm_ui(ctx);
         self.keyboard_combos_ui(ctx);
         self.request_log_ui(ctx);
         self.spam_warnings_ui(ctx);

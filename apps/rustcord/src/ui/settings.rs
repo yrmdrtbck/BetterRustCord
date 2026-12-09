@@ -3558,16 +3558,25 @@ impl RustCord {
             }
             return;
         };
-        let desc = "New versions are downloaded in the background and installed for the next time RustCord starts. RustCord looks for them on GitHub a minute after it starts and every 6 hours.";
-        if let Some(on) = toggle_row(ui, t, "Update automatically", desc, updater.enabled()) {
+        let (label, desc) = if updater.commit_channel() {
+            ("Check for builds automatically", "Check GitHub for new main builds. Nothing downloads until you choose to install it.")
+        } else {
+            ("Update automatically", "New versions are downloaded in the background and installed for the next time RustCord starts. RustCord looks for them on GitHub a minute after it starts and every 6 hours.")
+        };
+        if let Some(on) = toggle_row(ui, t, label, desc, updater.enabled()) {
             updater.set_enabled(on);
         }
         let status = updater.status();
-        let ready = matches!(status, crate::updater::Status::Ready(_));
+        use crate::updater::Status;
+        let action = match status {
+            Status::Ready(_) | Status::RestartPending(_) => "Restart",
+            Status::Available { .. } => "Download and Install",
+            _ => "Check for Updates",
+        };
         let (title, desc) = update_status(&status, updater.enabled());
-        if button_row(ui, t, &title, &desc, if ready { "Restart" } else { "Check for Updates" }, ButtonKind::Secondary) && !status.busy() {
-            if ready {
-                self.install_update(ui.ctx());
+        if button_row(ui, t, &title, &desc, action, ButtonKind::Secondary) && !status.busy() {
+            if matches!(status, Status::Available { .. } | Status::Ready(_)) {
+                self.activate_update(ui.ctx(), &status);
             } else {
                 updater.check_now();
             }
@@ -3582,15 +3591,18 @@ fn update_status(status: &crate::updater::Status, automatic: bool) -> (String, S
     match status {
         Status::Idle if automatic => (concat!("RustCord ", env!("CARGO_PKG_VERSION")).into(), "Not checked for a newer version yet.".into()),
         Status::Idle => (concat!("RustCord ", env!("CARGO_PKG_VERSION")).into(), "Automatic updates are off.".into()),
-        Status::Checking => ("Checking for updates\u{2026}".into(), String::new()),
+        Status::Checking | Status::ConfirmingBuild => ("Checking for updates\u{2026}".into(), String::new()),
         Status::UpToDate(at) => {
             let clock = if super::hour24() { at.format("%H:%M") } else { at.format("%-I:%M %p") };
             ("RustCord is up to date".into(), format!("Checked at {clock}."))
         }
+        Status::BuildPending(sha) => ("Windows build not ready yet".into(), format!("Main is at {}. A verified Windows installer isn’t available yet.", &sha[..12])),
+        Status::NotAhead => ("No newer main build".into(), "The current main commit isn’t a descendant of this build. RustCord won’t replace it automatically.".into()),
+        Status::Available { sha, version } => ("BetterRustCord update available".into(), format!("Build {} (RustCord {version}) is ready to download.", &sha[..12])),
         Status::Downloading { version, done, total } => (format!("Downloading RustCord {version}\u{2026}"), format!("{:.1} of {:.1} MB", mb(*done), mb(*total))),
         Status::Installing(version) => (format!("Installing RustCord {version}\u{2026}"), String::new()),
-        Status::Ready(version) => (format!("RustCord {version} is ready"), "It's installed and starts the next time RustCord does. Restart to use it now.".into()),
-        Status::Failed(e) => ("Couldn't update".into(), format!("{e}.")),
+        Status::Ready(version) | Status::RestartPending(version) => (format!("RustCord {version} is ready"), "It's installed and starts the next time RustCord does. Restart to use it now.".into()),
+        Status::Failed(e) | Status::InstallFailed(e) => ("Couldn't update".into(), format!("{e}.")),
     }
 }
 

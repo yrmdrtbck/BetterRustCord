@@ -1,4 +1,13 @@
 fn main() {
+    const BUILD_SHA: &str = "BETTERRUSTCORD_BUILD_SHA";
+    println!("cargo:rerun-if-env-changed={BUILD_SHA}");
+    if let Some(sha) = std::env::var_os(BUILD_SHA) {
+        let sha = sha.to_str().expect("BETTERRUSTCORD_BUILD_SHA must be UTF-8");
+        assert!(sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "BETTERRUSTCORD_BUILD_SHA must be a full lowercase Git SHA");
+        println!("cargo:rustc-env={BUILD_SHA}={sha}");
+    }
+
     // Give the Windows .exe RustCord's icon.
     println!("cargo:rerun-if-changed=rustcord.rc");
     println!("cargo:rerun-if-changed=assets/rustcord.ico");

@@ -1,0 +1,113 @@
+name: Windows commit build
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  package:
+    # Source-only rollout: remove the literal guard after native Windows sign-off.
+    if: >-
+      false && github.repository == 'yrmdrtbck/BetterRustCord' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      !github.event.deleted && github.sha == github.event.after &&
+      vars.BETTERRUSTCORD_WINDOWS_RELEASES == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.bundle.outputs.artifact-id }}
+      version: ${{ steps.package.outputs.version }}
+    env:
+      BETTERRUSTCORD_BUILD_SHA: ${{ github.sha }}
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify revision and install Windows x64 MSVC Rust
+        shell: pwsh
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:BETTERRUSTCORD_BUILD_SHA -or $actual -cnotmatch '^[0-9a-f]{40}$') {
+            throw 'Checkout does not match the full push SHA'
+          }
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+
+      - name: Test release tooling and RustCord
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s .github/scripts -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p discord -p rencord -p voice -p rustcord
+
+      - name: Build and verify installer
+        id: package
+        shell: pwsh
+        env:
+          RUSTCORD_REGISTRY_URL: ${{ secrets.RUSTCORD_REGISTRY_URL }}
+        run: |
+          $metadata = cargo metadata --format-version 1 --no-deps --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $app = ($metadata | ConvertFrom-Json).packages | Where-Object name -eq rustcord
+          if (@($app).Count -ne 1 -or $app.version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$') {
+            throw 'Expected one rustcord package with a valid Cargo version'
+          }
+          if (Test-Path dist) { throw 'Refusing to reuse a pre-existing dist directory' }
+          cmd.exe /d /c build-installer.cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code HEAD -- Cargo.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B .github/scripts/publish_windows_build.py verify dist $app.version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "version=$($app.version)" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: bundle
+        with:
+          name: windows-${{ github.sha }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    # Serialize release operations for the same commit, including re-runs.
+    concurrency:
+      group: windows-commit-release-${{ github.sha }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Require the package job's artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.package.outputs.artifact-id }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]'
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.package.outputs.artifact-id }}
+          path: bundle
+          digest-mismatch: error
+
+      - name: Publish only a complete SHA-bound release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -B .github/scripts/publish_windows_build.py publish bundle "$VERSION"

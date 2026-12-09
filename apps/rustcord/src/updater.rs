@@ -1,30 +1,28 @@
-//! Automatic updates, for a RustCord installed with RustCordSetup on Windows.
-//!
-//! A minute after it starts, and every six hours after that, RustCord asks
-//! GitHub for its latest release. A newer version's installer is downloaded,
-//! checked against the SHA-256 published beside it and run silently: the new
-//! version is in place for the next start (the running program is moved
-//! aside, as `rustcord.old`), and the title bar shows Discord's green
-//! "Update Ready!" button, which restarts into it.
-//!
-//! Whether it does this is one registry value, `HKCU\Software\RustCord\
-//! AutoUpdate` (0 = off, missing = on), set on the installer's last page and
-//! in Settings → About. "Check for Updates" there works either way. Copies
-//! that weren't installed (development builds, the Linux and macOS builds)
-//! never check.
+//! Updates for Windows copies installed with RustCordSetup. CI-marked builds
+//! discover the build for main; only a user click starts an asset download.
+//! Unmarked builds keep the legacy background version update behavior.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 /// The latest published (not draft, not pre-release) release.
 const LATEST: &str = "https://api.github.com/repos/yrmdrtbck/BetterRustCord/releases/latest";
+const API: &str = "https://api.github.com/repos/yrmdrtbck/BetterRustCord";
 /// Where installers are downloaded from (nothing else is run).
 const DOWNLOADS: &str = "https://github.com/yrmdrtbck/BetterRustCord/releases/download/";
 pub const RELEASES_PAGE: &str = "https://github.com/yrmdrtbck/BetterRustCord/releases";
 const FIRST_CHECK: Duration = Duration::from_secs(60);
 const EVERY: Duration = Duration::from_secs(6 * 3600);
+const COMMIT_EVERY: Duration = Duration::from_secs(10 * 60);
+const BUILD_RETRY: Duration = Duration::from_secs(5 * 60);
+const MAX_METADATA: u64 = 16 * 1024 * 1024;
+const MAX_INSTALLER: u64 = 512 * 1024 * 1024;
+const MAX_CHECKSUM: u64 = 1024;
 const EXE: &str = "rustcord.exe";
 const UNINSTALLER: &str = "rustcord-uninstall.exe";
 
@@ -33,27 +31,51 @@ pub enum Status {
     /// Not checked yet.
     Idle,
     Checking,
+    ConfirmingBuild,
     /// Nothing newer, as of then.
     UpToDate(chrono::DateTime<chrono::Local>),
+    BuildPending(String),
+    NotAhead,
+    Available { sha: String, version: String },
     Downloading { version: String, done: u64, total: u64 },
     Installing(String),
     /// Installed: RustCord starts as this version from now on.
     Ready(String),
+    RestartPending(String),
+    InstallFailed(String),
     Failed(String),
 }
 
 impl Status {
     /// Checking, downloading or installing.
     pub fn busy(&self) -> bool {
-        matches!(self, Self::Checking | Self::Downloading { .. } | Self::Installing(_))
+        matches!(self, Self::Checking | Self::ConfirmingBuild | Self::Downloading { .. } | Self::Installing(_) | Self::RestartPending(_) | Self::InstallFailed(_))
     }
+
+    pub fn title_bar_button(&self) -> Option<(bool, &'static str)> {
+        match self {
+            Self::Ready(_) => Some((true, "Update Ready!")),
+            Self::Available { .. } => Some((true, "Download and Install Update")),
+            Self::ConfirmingBuild => Some((false, "Checking Update")),
+            Self::Downloading { .. } => Some((false, "Downloading Update")),
+            Self::Installing(_) => Some((false, "Installing Update")),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Request {
+    Check,
+    Install(String),
 }
 
 pub struct Updater {
     status: Arc<Mutex<Status>>,
     enabled: bool,
-    check_now: Sender<()>,
+    requests: Sender<Request>,
     dir: PathBuf,
+    commit_channel: bool,
 }
 
 impl Updater {
@@ -67,7 +89,8 @@ impl Updater {
         // acts as the installed copy at that version, checking right away,
         // so an update can be tried from start to end (it goes to the real
         // install, in %LOCALAPPDATA%\Programs\RustCord).
-        let pretend = crate::diagnostics::dev_var("RUSTCORD_DEV_UPDATE_FROM").ok();
+        let sha = option_env!("BETTERRUSTCORD_BUILD_SHA");
+        let pretend = sha.is_none().then(|| crate::diagnostics::dev_var("RUSTCORD_DEV_UPDATE_FROM").ok()).flatten();
         let dir = if pretend.is_some() {
             PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs").join("RustCord")
         } else {
@@ -83,10 +106,18 @@ impl Updater {
         let first = if pretend.is_some() { Duration::from_secs(5) } else { FIRST_CHECK };
         let version = pretend.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
         let status = Arc::new(Mutex::new(Status::Idle));
-        let (check_now, wake) = std::sync::mpsc::channel();
+        let (requests, wake) = std::sync::mpsc::channel();
         let (shared, ctx, folder) = (status.clone(), ctx.clone(), dir.clone());
-        std::thread::Builder::new().name("updater".into()).spawn(move || run(&shared, &wake, &ctx, &folder, version, first)).ok()?;
-        Some(Self { status, enabled: enabled(), check_now, dir })
+        std::thread::Builder::new().name("updater".into()).spawn(move || run(&shared, &wake, &ctx, &folder, version, sha, first)).ok()?;
+        Some(Self { status, enabled: enabled(), requests, dir, commit_channel: sha.is_some() })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(initial: Status) -> (Self, Receiver<Request>) {
+        let (requests, wake) = std::sync::mpsc::channel();
+        let updater = Self { status: Arc::new(Mutex::new(initial)), enabled: false, requests,
+            dir: PathBuf::new(), commit_channel: true };
+        (updater, wake)
     }
 
     pub fn status(&self) -> Status {
@@ -97,31 +128,49 @@ impl Updater {
         self.enabled
     }
 
-    /// Turn automatic updates on or off (turning them on checks right away).
+    pub fn commit_channel(&self) -> bool {
+        self.commit_channel
+    }
+
+    /// Turn automatic checks on or off (turning them on checks right away).
     pub fn set_enabled(&mut self, on: bool) {
         self.enabled = on;
         set_enabled(on);
         log::info!("updater: automatic updates turned {}", if on { "on" } else { "off" });
-        if on && !self.status().busy() {
-            let _ = self.check_now.send(());
+        if on {
+            self.check_now();
         }
     }
 
-    /// "Check for Updates": also installs what it finds, when updates are off.
+    /// On the legacy version channel, checking also installs any update found.
     pub fn check_now(&self) {
         if !self.status().busy() {
-            let _ = self.check_now.send(());
+            let _ = self.requests.send(Request::Check);
         }
     }
 
-    /// The title bar's button: Some(true) when an update is ready, Some(false)
-    /// while one is being fetched.
-    pub fn title_bar_button(&self) -> Option<bool> {
-        match self.status() {
-            Status::Ready(_) => Some(true),
-            Status::Downloading { .. } | Status::Installing(_) => Some(false),
-            _ => None,
+    /// Carry the SHA shown in this frame, not whichever build a poll finds next.
+    pub fn request_install(&self, sha: String) {
+        let _ = self.requests.send(Request::Install(sha));
+    }
+
+    /// The UI handles voice safety at restart time, not at download time.
+    pub fn take_restart(&self) -> bool {
+        let Ok(mut status) = self.status.lock() else { return false };
+        if let Status::RestartPending(version) = &*status {
+            *status = Status::Ready(version.clone());
+            true
+        } else {
+            false
         }
+    }
+
+    pub fn take_install_error(&self) -> Option<String> {
+        let mut status = self.status.lock().ok()?;
+        let Status::InstallFailed(error) = &*status else { return None };
+        let error = error.clone();
+        *status = Status::Failed(error.clone());
+        Some(error)
     }
 
     /// The installed program (the new version, once one is ready).
@@ -132,7 +181,7 @@ impl Updater {
 
 /// The background thread: `installed` is the running version, and the first
 /// check comes after `first`.
-fn run(status: &Mutex<Status>, wake: &Receiver<()>, ctx: &eframe::egui::Context, dir: &Path, mut installed: String, first: Duration) {
+fn run(status: &Mutex<Status>, wake: &Receiver<Request>, ctx: &eframe::egui::Context, dir: &Path, mut installed: String, sha: Option<&str>, first: Duration) {
     let set = |s: Status| {
         if let Ok(mut current) = status.lock() {
             *current = s;
@@ -140,25 +189,63 @@ fn run(status: &Mutex<Status>, wake: &Receiver<()>, ctx: &eframe::egui::Context,
         ctx.request_repaint();
     };
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(60)).user_agent("RustCord").build() else { return };
-    // The program the last update moved aside (it was running then).
-    let _ = std::fs::remove_file(dir.join("rustcord.old"));
+    let client = || reqwest::Client::builder().https_only(true).timeout(Duration::from_secs(20)).user_agent("RustCord");
+    let Ok(api) = client().redirect(reqwest::redirect::Policy::none()).build() else { return };
+    let Ok(assets) = client().referer(false).redirect(reqwest::redirect::Policy::custom(|hop| {
+        if hop.previous().len() <= 5 && allowed_asset_url(hop.url()) {
+            hop.follow()
+        } else {
+            hop.error("Installer download redirected to an untrusted URL or too many times")
+        }
+    })).build() else { return };
     let mut next = Instant::now() + first;
     loop {
-        let asked = match wake.recv_timeout(next.saturating_duration_since(Instant::now())) {
-            Ok(()) => true,
-            Err(RecvTimeoutError::Timeout) => false,
+        let request = match wake.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(request) => Some(request),
+            Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        if !asked {
-            next = Instant::now() + EVERY;
-            if !enabled() {
-                continue;
+        next = Instant::now() + if sha.is_some() { COMMIT_EVERY } else { EVERY };
+        if request.is_none() && !enabled() {
+            continue;
+        }
+        if let Some(sha) = sha {
+            let current = status.lock().map(|s| s.clone()).unwrap_or(Status::Idle);
+            if matches!(current, Status::Ready(_) | Status::RestartPending(_)) {
+                continue; // Only one successful install per running binary.
             }
+            let chosen = match &request {
+                Some(Request::Install(chosen)) if matches!(&current, Status::Available { sha, .. } if sha == chosen) => Some(chosen.as_str()),
+                Some(Request::Install(_)) => continue,
+                _ => None,
+            };
+            if chosen.is_some() {
+                set(Status::ConfirmingBuild);
+            } else if request.is_some() || !matches!(current, Status::Available { .. } | Status::InstallFailed(_)) {
+                set(Status::Checking);
+            }
+            let result = runtime.block_on(commit_update(sha, chosen, async |url| github_json(&api, url).await, async |package: &Package| {
+                set(Status::Downloading { version: package.version.clone(), done: 0, total: package.exe.size });
+                let verified = download_package(&assets, package, &set).await?;
+                set(Status::ConfirmingBuild);
+                Ok(verified)
+            }, |scratch, version| run_setup(scratch, dir, version, true, &set)));
+            let outcome = result.unwrap_or_else(|e| {
+                log::warn!("updater: {e}");
+                if chosen.is_some() { Status::InstallFailed(e) } else { Status::Failed(e) }
+            });
+            if matches!(outcome, Status::BuildPending(_)) {
+                next = Instant::now() + BUILD_RETRY;
+            }
+            set(outcome);
+            continue;
+        }
+        if matches!(request, Some(Request::Install(_))) {
+            continue;
         }
         let ready = status.lock().ok().and_then(|s| if let Status::Ready(v) = &*s { Some(v.clone()) } else { None });
         set(Status::Checking);
-        match runtime.block_on(update(&client, dir, &installed, &set)) {
+        match runtime.block_on(update_version(&api, &assets, dir, &installed, &set)) {
             Ok(Some(version)) => {
                 log::info!("updater: RustCord {version} is installed and starts next time");
                 installed = version.clone();
@@ -174,92 +261,294 @@ fn run(status: &Mutex<Status>, wake: &Receiver<()>, ctx: &eframe::egui::Context,
     }
 }
 
-/// Install the latest release if it is newer than `installed`: its version
-/// when it was.
-async fn update(client: &reqwest::Client, dir: &Path, installed: &str, set: &impl Fn(Status)) -> Result<Option<String>, String> {
-    let offline = |e: reqwest::Error| format!("Couldn't reach GitHub ({e})");
-    let release: serde_json::Value = client
-        .get(LATEST)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(offline)?
-        .json()
-        .await
-        .map_err(offline)?;
-    let version = release["tag_name"].as_str().map(|t| t.trim_start_matches('v').to_string()).ok_or("GitHub's answer had no version in it")?;
-    if !newer(&version, installed) {
+async fn update_version(api: &reqwest::Client, assets: &reqwest::Client, dir: &Path, installed: &str, set: &impl Fn(Status)) -> Result<Option<String>, String> {
+    let release = github_json(api, LATEST).await?.ok_or("GitHub's latest release wasn't found")?;
+    let tag = release["tag_name"].as_str().ok_or("GitHub's answer had no version in it")?;
+    let version = tag.trim_start_matches('v');
+    if !newer(version, installed) {
         return Ok(None);
     }
+    let package = package_for_version(&release, tag, version).ok_or_else(|| format!("RustCord {version} has no complete Windows installer"))?;
+    let scratch = download_package(assets, &package, set).await?;
+    run_setup(scratch, dir, &package.version, false, set)?;
+    Ok(Some(package.version))
+}
+
+struct Asset {
+    url: String,
+    size: u64,
+    digest: Option<String>,
+}
+
+struct Package {
+    version: String,
+    exe: Asset,
+    checksum: Asset,
+}
+
+/// A metadata-only check, unless `chosen` names the same ready build found by
+/// this check. HTTP and installer execution are separate boundaries.
+async fn commit_update<T>(
+    installed: &str,
+    mut chosen: Option<&str>,
+    get: impl AsyncFn(&str) -> Result<Option<Value>, String>,
+    download: impl AsyncFn(&Package) -> Result<T, String>,
+    install: impl FnOnce(T, &str) -> Result<(), String>,
+) -> Result<Status, String> {
+    if !valid_sha(installed) {
+        return Err("The running build's commit is invalid".into());
+    }
+    let mut sha = main_sha(&get).await?;
+    loop {
+        if sha == installed {
+            return Ok(Status::UpToDate(chrono::Local::now()));
+        }
+        let comparison = get(&format!("{API}/compare/{installed}...{sha}?per_page=1")).await?;
+        if !comparison.is_some_and(|c| ahead(&c, installed, &sha)) {
+            return Ok(Status::NotAhead);
+        }
+        let tag = format!("build-{sha}");
+        let release = get(&format!("{API}/releases/tags/{tag}")).await?;
+        let Some(package) = release.and_then(|release| commit_package(&release, &tag)) else {
+            return Ok(Status::BuildPending(sha));
+        };
+        // Release target_commitish can be a branch name. CI publishes a direct
+        // Git tag, so verify that ref instead of trusting the release field.
+        let Some(target) = get(&format!("{API}/git/ref/tags/{tag}")).await? else {
+            return Ok(Status::BuildPending(sha));
+        };
+        if ref_commit(&target, &format!("refs/tags/{tag}")) != Some(sha.as_str()) {
+            return Err("The published build tag doesn't point to the main commit".into());
+        }
+        if chosen != Some(sha.as_str()) {
+            return Ok(Status::Available { sha, version: package.version });
+        }
+
+        let verified = download(&package).await?;
+        // Recheck after verification, with no asynchronous work before launch.
+        let latest = main_sha(&get).await?;
+        if latest == sha {
+            install(verified, &package.version)?;
+            return Ok(Status::RestartPending(package.version));
+        }
+        drop(verified);
+        // Refresh from the tip we just observed. A different build, even if
+        // ready, still needs a new click.
+        chosen = None;
+        sha = latest;
+    }
+}
+
+async fn main_sha(get: &impl AsyncFn(&str) -> Result<Option<Value>, String>) -> Result<String, String> {
+    let main = get(&format!("{API}/git/ref/heads/main")).await?.ok_or("Couldn't find BetterRustCord's main branch")?;
+    ref_commit(&main, "refs/heads/main").map(str::to_owned).ok_or_else(|| "GitHub returned an invalid main commit".into())
+}
+
+fn ref_commit<'a>(reference: &'a Value, expected: &str) -> Option<&'a str> {
+    if reference["ref"] != expected || reference["object"]["type"] != "commit" {
+        return None;
+    }
+    reference["object"]["sha"].as_str().filter(|s| valid_sha(s))
+}
+
+async fn github_json(client: &reqwest::Client, url: &str) -> Result<Option<Value>, String> {
+    let response = client.get(url).header("Accept", "application/vnd.github+json").header("Cache-Control", "no-cache").send().await.map_err(network_error)?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(format!("GitHub couldn't check for an update (HTTP {})", response.status()));
+    }
+    let data = limited_body(response, MAX_METADATA).await?;
+    serde_json::from_slice(&data).map(Some).map_err(|_| "GitHub returned invalid update metadata".into())
+}
+
+fn commit_package(release: &Value, tag: &str) -> Option<Package> {
+    if release["tag_name"] != tag || release["draft"].as_bool() != Some(false) || release["immutable"] != true
+        || release["published_at"].as_str().filter(|s| !s.is_empty()).is_none() {
+        return None;
+    }
+    let mut versions = release["assets"].as_array()?.iter().filter_map(|asset| {
+        let name = asset["name"].as_str()?;
+        let version = name.strip_prefix("RustCordSetup-")?.strip_suffix(".exe")?;
+        semver::Version::parse(version).ok().map(|_| version)
+    });
+    let version = versions.next()?;
+    if versions.next().is_some() {
+        return None;
+    }
+    let package = package_for_version(release, tag, version)?;
+    // The commit publisher verifies both hashes and requires immutability.
+    // Require those same fields before offering to execute these assets.
+    (package.exe.digest.is_some() && package.checksum.digest.is_some()).then_some(package)
+}
+
+fn package_for_version(release: &Value, tag: &str, version: &str) -> Option<Package> {
+    semver::Version::parse(version).ok()?;
+    let asset = |name: &str, max_size: u64| {
+        let mut matches = release["assets"].as_array()?.iter().filter(|a| a["name"] == name);
+        let metadata = matches.next()?;
+        let size = metadata["size"].as_u64()?;
+        let url = format!("{DOWNLOADS}{tag}/{name}");
+        if matches.next().is_some() || metadata["state"] != "uploaded" || !(1..=max_size).contains(&size)
+            || metadata["browser_download_url"] != url {
+            return None;
+        }
+        let digest = match &metadata["digest"] {
+            Value::Null => None,
+            Value::String(d) => Some(parse_hash(d.strip_prefix("sha256:")?)?),
+            _ => return None,
+        };
+        Some(Asset { url, size, digest })
+    };
     let name = format!("RustCordSetup-{version}.exe");
-    let asset = |file: &str| {
-        release["assets"].as_array().into_iter().flatten().find(|a| a["name"] == file).and_then(|a| Some((a["browser_download_url"].as_str()?.to_string(), a["size"].as_u64().unwrap_or(0))))
-    };
-    let (Some((url, size)), Some((sum_url, _))) = (asset(&name), asset(&format!("{name}.sha256"))) else {
-        return Err(format!("RustCord {version} has no Windows installer yet"));
-    };
-    if !url.starts_with(DOWNLOADS) || !sum_url.starts_with(DOWNLOADS) {
-        return Err(format!("RustCord {version}'s installer isn't on RustCord's release page"));
-    }
-    let failed = |e: reqwest::Error| format!("Couldn't download RustCord {version} ({e})");
-    let sums = client.get(&sum_url).send().await.and_then(|r| r.error_for_status()).map_err(failed)?.text().await.map_err(failed)?;
-    let expected = sums.split_whitespace().next().filter(|h| h.len() == 64).ok_or(format!("RustCord {version}'s checksum file is unreadable"))?.to_ascii_lowercase();
+    Some(Package { version: version.into(), exe: asset(&name, MAX_INSTALLER)?, checksum: asset(&format!("{name}.sha256"), MAX_CHECKSUM)? })
+}
 
-    log::info!("updater: downloading RustCord {version}");
-    let file = std::env::temp_dir().join(&name);
-    let mut response = client.get(&url).timeout(Duration::from_secs(30 * 60)).send().await.and_then(|r| r.error_for_status()).map_err(failed)?;
-    let total = response.content_length().unwrap_or(size);
-    let downloaded = async {
-        use sha2::Digest;
-        use std::io::Write;
-        let mut out = std::fs::File::create(&file).map_err(|e| format!("Couldn't save the download ({e})"))?;
-        let mut hash = sha2::Sha256::new();
-        let mut done = 0u64;
-        let mut shown = u64::MAX;
-        while let Some(chunk) = response.chunk().await.map_err(failed)? {
-            out.write_all(&chunk).map_err(|e| format!("Couldn't save the download ({e})"))?;
-            hash.update(&chunk);
-            done += chunk.len() as u64;
-            // (The page shows whole percents: no repaint for less.)
-            let percent = done * 100 / total.max(1);
-            if percent != shown {
-                shown = percent;
-                set(Status::Downloading { version: version.clone(), done, total });
-            }
+fn allowed_asset_url(url: &reqwest::Url) -> bool {
+    url.scheme() == "https" && url.port().is_none() && url.username().is_empty() && url.password().is_none()
+        && matches!(url.host_str(), Some("github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com"))
+}
+
+fn network_error(error: reqwest::Error) -> String {
+    // Don't log the signed query string of a CDN URL.
+    format!("Couldn't fetch the update from GitHub ({})", error.without_url())
+}
+
+async fn limited_body(mut response: reqwest::Response, max: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+        if (bytes.len() as u64 + chunk.len() as u64) > max {
+            return Err("GitHub's response was too large".into());
         }
-        out.flush().map_err(|e| format!("Couldn't save the download ({e})"))?;
-        let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        if got == expected {
-            Ok(())
-        } else {
-            Err(format!("RustCord {version}'s download was damaged (its checksum doesn't match)"))
-        }
+        bytes.extend_from_slice(&chunk);
     }
-    .await;
-    if let Err(e) = downloaded {
-        let _ = std::fs::remove_file(&file);
-        return Err(e);
+    Ok(bytes)
+}
+
+fn parse_hash(hash: &str) -> Option<String> {
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hash.to_ascii_lowercase())
+}
+
+async fn fetch_asset(client: &reqwest::Client, asset: &Asset) -> Result<reqwest::Response, String> {
+    let url = asset.url.parse().map_err(|_| "The installer URL is invalid")?;
+    if !allowed_asset_url(&url) {
+        return Err("The installer URL isn't on GitHub".into());
+    }
+    let timeout = if asset.size <= MAX_CHECKSUM { Duration::from_secs(20) } else { Duration::from_secs(30 * 60) };
+    let response = client.get(url).timeout(timeout).send().await.map_err(network_error)?;
+    if response.status() != reqwest::StatusCode::OK || !allowed_asset_url(response.url()) {
+        return Err(format!("GitHub couldn't provide the installer asset (HTTP {})", response.status()));
+    }
+    if response.content_length().is_some_and(|length| length != asset.size) {
+        return Err("The download size doesn't match the release".into());
+    }
+    Ok(response)
+}
+
+const SETUP_EXE: &str = "RustCordSetup.exe";
+
+async fn download_package(client: &reqwest::Client, package: &Package, set: &impl Fn(Status)) -> Result<tempfile::TempDir, String> {
+    let Package { version, exe, checksum } = package;
+    let sums = limited_body(fetch_asset(client, checksum).await?, checksum.size).await?;
+    if sums.len() as u64 != checksum.size || checksum.digest.as_ref().is_some_and(|digest| *digest != format!("{:x}", Sha256::digest(&sums))) {
+        return Err("The checksum file doesn't match the release".into());
+    }
+    let expected = std::str::from_utf8(&sums).ok().and_then(|text| text.split_whitespace().next()).and_then(parse_hash)
+        .ok_or("The installer checksum file is unreadable")?;
+    if exe.digest.as_ref().is_some_and(|digest| *digest != expected) {
+        return Err("The installer checksums in the release disagree".into());
     }
 
+    // Use a freshly created directory in the Windows user profile, not a
+    // predictable executable filename in a possibly shared TEMP directory.
+    let profile = directories::BaseDirs::new()
+        .ok_or("Couldn't find the Windows user data directory")?;
+    let save_error = |e| format!("Couldn't save the download ({e})");
+    let scratch = tempfile::Builder::new().prefix("RustCordUpdate-").tempdir_in(profile.data_local_dir()).map_err(save_error)?;
+    let file = scratch.path().join(SETUP_EXE);
+    let mut out = std::fs::File::create_new(&file).map_err(save_error)?;
+    let mut response = fetch_asset(client, exe).await?;
+    let mut download = InstallerDownload::new(exe.size);
+    let mut shown = u64::MAX;
+    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+        download.write(&mut out, &chunk)?;
+        let percent = download.done * 100 / download.total;
+        if percent != shown {
+            shown = percent;
+            set(Status::Downloading { version: version.clone(), done: download.done, total: download.total });
+        }
+    }
+    out.flush().map_err(save_error)?;
+    drop(out);
+    download.verify(&expected)?;
+    Ok(scratch)
+}
+
+fn run_setup(scratch: tempfile::TempDir, dir: &Path, version: &str, managed: bool, set: &impl Fn(Status)) -> Result<(), String> {
     // The installer's silent mode: it keeps the shortcuts and the settings,
     // and moves the running program aside instead of closing it.
-    set(Status::Installing(version.clone()));
+    set(Status::Installing(version.into()));
     log::info!("updater: installing RustCord {version}");
-    let mut setup = std::process::Command::new(&file);
-    setup.arg("/S").arg("--dir").arg(dir);
+    let mut setup = std::process::Command::new(scratch.path().join(SETUP_EXE));
+    setup.arg("/S").arg("--dir").arg(dir).current_dir(scratch.path());
+    if managed {
+        setup.arg("--managed-update");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         setup.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     let result = setup.status();
-    let _ = std::fs::remove_file(&file);
     match result {
-        Ok(s) if s.success() => Ok(Some(version)),
+        Ok(s) if s.success() && dir.join(EXE).is_file() => Ok(()),
+        Ok(_) if !dir.join(EXE).is_file() => Err(format!("RustCord {version}'s installer didn't leave a launchable executable. Run Setup to repair the installation")),
         Ok(s) => Err(format!("RustCord {version}'s installer failed (exit code {})", s.code().unwrap_or(-1))),
         Err(e) => Err(format!("Couldn't start RustCord {version}'s installer ({e})")),
     }
+}
+
+struct InstallerDownload {
+    hash: Sha256,
+    done: u64,
+    total: u64,
+}
+
+impl InstallerDownload {
+    fn new(total: u64) -> Self {
+        Self { hash: Sha256::new(), done: 0, total }
+    }
+
+    fn write(&mut self, out: &mut impl Write, chunk: &[u8]) -> Result<(), String> {
+        if chunk.len() as u64 > self.total - self.done {
+            return Err("The installer is larger than advertised".into());
+        }
+        out.write_all(chunk).map_err(|e| format!("Couldn't save the download ({e})"))?;
+        self.hash.update(chunk);
+        self.done += chunk.len() as u64;
+        Ok(())
+    }
+
+    fn verify(self, expected: &str) -> Result<(), String> {
+        if self.done != self.total || format!("{:x}", self.hash.finalize()) != expected {
+            return Err("The installer download didn't match its size and checksum".into());
+        }
+        Ok(())
+    }
+}
+
+fn valid_sha(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn ahead(comparison: &serde_json::Value, installed: &str, candidate: &str) -> bool {
+    valid_sha(installed) && valid_sha(candidate) && installed != candidate
+        && comparison["status"] == "ahead"
+        && comparison["ahead_by"].as_u64().is_some_and(|count| count > 0)
+        && comparison["behind_by"].as_u64() == Some(0)
+        && comparison["base_commit"]["sha"] == installed
+        && comparison["merge_base_commit"]["sha"] == installed
 }
 
 /// Is version `a` newer than `b`? ("0.10.0" is newer than "0.9.2".)
@@ -313,6 +602,163 @@ fn set_enabled(_on: bool) {}
 #[cfg(test)]
 mod tests {
     use super::newer;
+
+    #[tokio::test]
+    async fn commit_check_never_downloads_and_a_click_cannot_install_a_different_tip() {
+        use super::{commit_update, Package, Status, API, DOWNLOADS};
+        use serde_json::json;
+        let installed = "a".repeat(40);
+        let sha = "b".repeat(40);
+        let stale_click = "c".repeat(40);
+        let name = "RustCordSetup-0.4.43.exe";
+        let asset = |name, tag: &str| json!({
+            "name": name, "state": "uploaded", "size": 100,
+            "digest": format!("sha256:{}", "d".repeat(64)),
+            "browser_download_url": format!("{DOWNLOADS}{tag}/{name}")
+        });
+        let sum = format!("{name}.sha256");
+        for (chosen, advance, next_ready) in [
+            (None, false, false), (Some(stale_click.as_str()), false, false),
+            (Some(sha.as_str()), true, false), (Some(sha.as_str()), true, true), (Some(sha.as_str()), false, false),
+        ] {
+            let calls = std::cell::Cell::new(0);
+            let downloaded = std::cell::Cell::new(false);
+            let status = commit_update(&installed, chosen, async |url: &str| {
+                let path = url.strip_prefix(API).unwrap();
+                let advanced = advance && downloaded.get();
+                let tip = if advanced { &stale_click } else { &sha };
+                let tag = format!("build-{tip}");
+                let value = if path == "/git/ref/heads/main" {
+                    json!({"ref": "refs/heads/main", "object": {"type": "commit", "sha": tip}})
+                } else if path == format!("/compare/{installed}...{tip}?per_page=1") {
+                    json!({"status": "ahead", "ahead_by": 1, "behind_by": 0,
+                        "base_commit": {"sha": installed}, "merge_base_commit": {"sha": installed}})
+                } else if path == format!("/releases/tags/{tag}") {
+                    if advanced && !next_ready {
+                        return Ok(None);
+                    }
+                    json!({"tag_name": tag, "draft": false, "published_at": "2026-12-01T00:00:00Z",
+                        "immutable": true, "assets": [asset(name, &tag), asset(sum.as_str(), &tag)]})
+                } else if path == format!("/git/ref/tags/{tag}") {
+                    json!({"ref": format!("refs/tags/{tag}"), "object": {"type": "commit", "sha": tip}})
+                } else {
+                    panic!("unexpected update endpoint: {path}");
+                };
+                Ok(Some(value))
+            }, async |package: &Package| {
+                assert_eq!(package.version, "0.4.43");
+                assert!(!downloaded.replace(true));
+                Ok(())
+            }, |(), _| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            }).await.unwrap();
+            assert_eq!(downloaded.get(), chosen == Some(sha.as_str()));
+            if advance {
+                assert_eq!(calls.get(), 0, "setup ran after main advanced during download");
+                if next_ready {
+                    assert!(matches!(status, Status::Available { sha: found, .. } if found == stale_click));
+                } else {
+                    assert!(matches!(status, Status::BuildPending(found) if found == stale_click));
+                }
+            } else if chosen == Some(sha.as_str()) {
+                assert!(matches!(status, Status::RestartPending(_)));
+                assert_eq!(calls.get(), 1);
+            } else {
+                assert!(matches!(status, Status::Available { sha: found, .. } if found == sha));
+                assert_eq!(calls.get(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn installer_requires_the_exact_length_and_sha256_before_it_can_run() {
+        use super::{InstallerDownload, parse_hash};
+        use sha2::{Digest, Sha256};
+        let payload = b"sample installer";
+        let expected = format!("{:x}", Sha256::digest(payload));
+        assert_eq!(parse_hash(&expected.to_uppercase()), Some(expected.clone()));
+        assert!(parse_hash(&"z".repeat(64)).is_none());
+
+        let size = payload.len() as u64;
+        let mut output = Vec::new();
+        let mut dl = InstallerDownload::new(size);
+        dl.write(&mut output, &payload[..6]).unwrap();
+        dl.write(&mut output, &payload[6..]).unwrap();
+        assert!(dl.write(&mut output, b"oversized").is_err());
+        assert_eq!(output, payload);
+        assert!(dl.verify(&expected).is_ok());
+
+        for (size, hash) in [(size + 1, expected), (size, "0".repeat(64))] {
+            let mut dl = InstallerDownload::new(size);
+            dl.write(&mut Vec::new(), payload).unwrap();
+            assert!(dl.verify(&hash).is_err());
+        }
+    }
+
+    #[test]
+    fn only_a_published_exact_tag_with_one_complete_windows_pair_is_ready() {
+        use super::{commit_package, DOWNLOADS};
+        use serde_json::json;
+        let tag = format!("build-{}", "b".repeat(40));
+        let name = "RustCordSetup-0.10.2.exe";
+        let asset = |name, size, state| json!({
+            "name": name, "size": size, "state": state, "digest": format!("sha256:{}", "d".repeat(64)),
+            "browser_download_url": format!("{DOWNLOADS}{tag}/{name}")
+        });
+        let sum_name = format!("{name}.sha256");
+        let release = json!({"tag_name": tag, "draft": false, "prerelease": true,
+            "published_at": "2026-12-01T00:00:00Z", "immutable": true,
+            "assets": [asset(name, 1000, "uploaded"), asset(sum_name.as_str(), 90, "uploaded")]});
+        assert_eq!(commit_package(&release, &tag).unwrap().version, "0.10.2");
+        for (field, value) in [("tag_name", json!("v0.10.2")), ("draft", json!(true)), ("immutable", json!(false)), ("published_at", json!(null)), ("assets", json!([]))] {
+            let mut other = release.clone();
+            other[field] = value;
+            assert!(commit_package(&other, &tag).is_none());
+        }
+        for (field, value) in [("state", json!("starter")), ("size", json!(0)), ("digest", json!(null)), ("browser_download_url", json!("https://evil.invalid/setup.exe"))] {
+            let mut other = release.clone();
+            other["assets"][1][field] = value;
+            assert!(commit_package(&other, &tag).is_none());
+        }
+        let mut duplicate = release.clone();
+        duplicate["assets"].as_array_mut().unwrap().push(asset(name, 1000, "uploaded"));
+        assert!(commit_package(&duplicate, &tag).is_none());
+    }
+
+    #[test]
+    fn asset_redirects_are_https_and_stay_on_exact_github_hosts() {
+        use super::allowed_asset_url;
+        for url in ["https://github.com/owner/release", "https://release-assets.githubusercontent.com/path", "https://objects.githubusercontent.com/path"] {
+            assert!(allowed_asset_url(&url.parse().unwrap()), "{url}");
+        }
+        for url in ["http://release-assets.githubusercontent.com/path", "https://github.com:444/", "https://foo@github.com/",
+            "https://github.com.evil.invalid/", "https://evil.githubusercontent.com/", "https://api.github.com/"] {
+            assert!(!allowed_asset_url(&url.parse().unwrap()), "{url}");
+        }
+    }
+
+    #[test]
+    fn only_a_strict_descendant_of_the_running_commit_can_update() {
+        use super::{ahead, valid_sha};
+        use serde_json::json;
+        let installed = "a".repeat(40);
+        let candidate = "b".repeat(40);
+        assert!(valid_sha(&installed));
+        for malformed in ["abcd", &"A".repeat(40), &"g".repeat(40), &"a".repeat(41)] {
+            assert!(!valid_sha(malformed));
+        }
+        let comparison = |status, ahead_by, behind_by, base: &str| json!({
+            "status": status, "ahead_by": ahead_by, "behind_by": behind_by,
+            "base_commit": {"sha": installed}, "merge_base_commit": {"sha": base}
+        });
+        assert!(ahead(&comparison("ahead", 1, 0, &installed), &installed, &candidate));
+        assert!(!ahead(&comparison("ahead", 1, 0, &installed), &installed, &installed));
+        assert!(!ahead(&comparison("behind", 0, 1, &candidate), &installed, &candidate));
+        assert!(!ahead(&comparison("diverged", 2, 1, &candidate), &installed, &candidate));
+        assert!(!ahead(&comparison("ahead", 1, 0, &candidate), &installed, &candidate));
+        assert!(!ahead(&comparison("ahead", 1, 1, &installed), &installed, &candidate));
+    }
 
     #[test]
     fn versions_compare_by_number() {
