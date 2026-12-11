@@ -778,8 +778,34 @@ impl Tile {
     }
 
     fn from_favourite(f: &FavoriteGif) -> Self {
-        Self { send: f.url.clone(), still: poster(&f.src), moving: format!("{}#anim", f.src), w: f.width as f32, h: f.height as f32, fav: f.clone() }
+        // The stored src can be MP4 even though sending uses the provider page.
+        // On builds without the MP4 picker decoder, use Tenor's small GIF instead.
+        let gif = if cfg!(windows) { None } else { tenor_gif_preview(&f.src) };
+        let src = gif.as_deref().unwrap_or(&f.src);
+        Self { send: f.url.clone(), still: poster(src), moving: format!("{src}#anim"), w: f.width as f32, h: f.height as f32, fav: f.clone() }
     }
+}
+
+fn tenor_gif_preview(src: &str) -> Option<String> {
+    let url = url::Url::parse(src).ok()?;
+    if url.scheme() != "https" || !matches!(url.host_str(), Some("media.tenor.com" | "media1.tenor.com" | "media.tenor.co"))
+        || !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+        return None;
+    }
+    let path: Vec<_> = url.path_segments()?.collect();
+    let (id, name) = match path.as_slice() {
+        [id, name] | ["m", id, name] => (*id, *name),
+        _ => return None,
+    };
+    // Tenor's compact media ID is an 11-character content key followed by
+    // a rendition suffix. Only rewrite the MP4 variants we recognize.
+    let key = id.strip_suffix("AAAPo").or_else(|| id.strip_suffix("AAAP1"))?;
+    let name = name.strip_suffix(".mp4")?;
+    let slug_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    if key.len() != 11 || !key.bytes().all(slug_byte) || name.is_empty() || !name.bytes().all(slug_byte) {
+        return None;
+    }
+    Some(format!("https://media.tenor.com/{key}AAAAM/{name}.gif"))
 }
 
 enum GifAction {
@@ -813,6 +839,38 @@ fn chat_gif_star(ui: &Ui, r: &egui::Response, favorite: bool) -> bool {
 #[cfg(test)]
 mod chat_gif_tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn tenor_mp4_favorite_has_a_gif_preview_without_changing_send_url() {
+        let fav = FavoriteGif {
+            url: "https://tenor.com/view/cirno-fumo-touhou-fumo-touhou-gif-23545101".into(),
+            src: "https://media.tenor.com/bweensMKzFUAAAPo/cirno-fumo.mp4".into(),
+            format: 2, width: 220, height: 123, order: 0,
+        };
+        let tile = Tile::from_favourite(&fav);
+        let gif = "https://media.tenor.com/bweensMKzFUAAAAM/cirno-fumo.gif";
+        assert_eq!(tile.still, poster(gif));
+        assert_eq!(tile.moving, format!("{gif}#anim"));
+        assert_eq!(tile.send, fav.url);
+        assert_eq!(tile.fav, fav);
+    }
+
+    #[test]
+    fn tenor_preview_only_rewrites_recognized_media_addresses() {
+        assert_eq!(tenor_gif_preview("https://media1.tenor.com/m/qoSlxMNid4sAAAP1/fumodance-cirno.mp4?unused=1").as_deref(),
+            Some("https://media.tenor.com/qoSlxMNid4sAAAAM/fumodance-cirno.gif"));
+        for src in [
+            "https://media.tenor.com.evil.example/bweensMKzFUAAAPo/cirno-fumo.mp4",
+            "https://media.tenor.com/bweensMKzFUAAAAC/cirno-fumo.gif",
+            "https://media.tenor.com/bweensMKzFUAAAXX/cirno-fumo.mp4",
+            "https://media.tenor.com/videos/10b5a62192508ab85ec795ce4124f12a/mp4",
+            "https://user@media.tenor.com/bweensMKzFUAAAPo/cirno-fumo.mp4",
+            "https://tenor.com/view/cirno-fumo",
+        ] {
+            assert_eq!(tenor_gif_preview(src), None, "{src}");
+        }
+    }
 
     #[test]
     fn only_a_click_on_the_top_left_star_toggles_the_gif() {
@@ -1366,7 +1424,10 @@ impl RustCord {
                     }
                 }
             } else {
-                let fav_bg = favs.and_then(|f| f.favorite_gifs.first()).map(|g| (poster(&g.src), format!("{}#anim", g.src)));
+                let fav_bg = favs.and_then(|f| f.favorite_gifs.first()).map(|g| {
+                    let tile = Tile::from_favourite(g);
+                    (tile.still, tile.moving)
+                });
                 gif_home(&mut bui, t, fav_bg, trending_bg, &cats, autoplay, &mut action, &mut played);
             }
         }
