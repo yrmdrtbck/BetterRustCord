@@ -38,6 +38,25 @@ fn dock_visible_avatars(width: f32, count: usize) -> usize {
     if count <= capacity { count } else { ((width - DOCK_OVERFLOW) / DOCK_STEP) as usize }
 }
 
+fn paint_dock_voice_status(
+    p: &egui::Painter, av: Rect, muted: bool, deafened: bool, server_mute: bool, server_deaf: bool, tip: &mut String,
+) {
+    use crate::style::icon::{DEAFENED, MIC_OFF};
+    // Deafening takes priority, even when Discord also reports mute.
+    let (glyph, server, status) = if deafened {
+        (DEAFENED, server_deaf, if server_deaf { "Server deafened" } else { "Deafened" })
+    } else if muted {
+        (MIC_OFF, server_mute, if server_mute { "Server muted" } else { "Muted" })
+    } else {
+        return;
+    };
+    let size = av.width().min(av.height());
+    p.circle_filled(av.center(), size / 2.0, Color32::from_black_alpha(195));
+    p.text(av.center(), Align2::CENTER_CENTER, glyph, icon_font(size * 0.9), if server { VOICE_RED } else { Color32::WHITE });
+    tip.push_str(" · ");
+    tip.push_str(status);
+}
+
 /// Joining: how long Discord gets to give you a working call.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// Waits before each automatic rejoin after a call dropped (like Discord's client).
@@ -1269,18 +1288,7 @@ impl RustCord {
             let muted = flags.server_mute || if is_me { self.self_mute } else { flags.muted };
             let deafened = flags.server_deaf || if is_me { self.self_deaf } else { flags.deafened };
             let mut tip = name;
-            for (active, server, glyph, dx, own, moderated) in [
-                (muted, flags.server_mute, crate::style::icon::MIC_OFF, -6.0, "Muted", "Server muted"),
-                (deafened, flags.server_deaf, crate::style::icon::DEAFENED, 6.0, "Deafened", "Server deafened"),
-            ] {
-                if active {
-                    let center = av.center() + vec2(if muted && deafened { dx } else { 0.0 }, 5.0);
-                    ui.painter().circle_filled(center, 5.75, Color32::from_black_alpha(175));
-                    ui.painter().text(center, Align2::CENTER_CENTER, glyph, icon_font(9.0), if server { VOICE_RED } else { Color32::WHITE });
-                    tip.push_str(" · ");
-                    tip.push_str(if server { moderated } else { own });
-                }
-            }
+            paint_dock_voice_status(ui.painter(), av, muted, deafened, flags.server_mute, flags.server_deaf, &mut tip);
             if resp.on_hover_text(tip).clicked() {
                 profile = Some((user.clone(), av.right_top() + vec2(8.0, -40.0)));
             }
@@ -1441,6 +1449,44 @@ fn ping_graph(ui: &mut Ui, t: &Theme, pings: &[(Instant, u32)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_paints_only_the_highest_priority_status_over_the_avatar() {
+        use crate::style::icon::{DEAFENED, MIC_OFF};
+        use egui::epaint::Shape;
+        let ctx = egui::Context::default();
+        crate::style::install_bundled_fonts(&ctx);
+        let av = Rect::from_min_size(pos2(40.0, 40.0), vec2(DOCK_AVATAR, DOCK_AVATAR));
+        let layer = egui::LayerId::new(Order::Foreground, egui::Id::new("dock-status-test"));
+        for (muted, deafened, server_mute, server_deaf, expected) in [
+            (true, true, false, false, Some((DEAFENED, Color32::WHITE, "Deafened"))),
+            (true, false, false, false, Some((MIC_OFF, Color32::WHITE, "Muted"))),
+            (false, true, false, false, Some((DEAFENED, Color32::WHITE, "Deafened"))),
+            (true, true, true, true, Some((DEAFENED, VOICE_RED, "Server deafened"))),
+            (true, false, true, false, Some((MIC_OFF, VOICE_RED, "Server muted"))),
+            (false, false, false, false, None),
+        ] {
+            let mut tip = "Participant".to_owned();
+            let output = ctx.run(Default::default(), |ctx| {
+                paint_dock_voice_status(&ctx.layer_painter(layer), av, muted, deafened, server_mute, server_deaf, &mut tip);
+            });
+            let shapes: Vec<_> = output.shapes.iter().map(|clipped| &clipped.shape).collect();
+            let Some((glyph, ink, status)) = expected else {
+                assert!(shapes.is_empty());
+                assert_eq!(tip, "Participant");
+                continue;
+            };
+            assert_eq!(shapes.len(), 2, "expected one scrim and one status glyph");
+            let [Shape::Circle(scrim), Shape::Text(text)] = shapes.as_slice() else { panic!("expected a scrim followed by its glyph") };
+            assert_eq!(scrim.center, av.center());
+            assert_eq!(scrim.radius, DOCK_AVATAR / 2.0);
+            assert_eq!(text.galley.job.text, glyph);
+            assert_eq!(text.fallback_color, ink);
+            assert!(text.galley.job.sections[0].format.font_id.size >= DOCK_AVATAR * 0.8);
+            assert!(text.galley.mesh_bounds.size().max_elem() >= DOCK_AVATAR * 0.65);
+            assert_eq!(tip, format!("Participant · {status}"));
+        }
+    }
 
     #[test]
     fn dock_reserves_overflow_only_when_needed() {
