@@ -39,6 +39,9 @@ rfd = "0.15"
 url = "2"
 wry = "=0.57.0"
 rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-all"] }
+# Ogg Opus attachments: use the same libopus as calls, and demux with Symphonia.
+opus2 = { version = "=0.4.0", default-features = false, features = ["backend-libopus", "static", "bundled"] }
+symphonia = { version = "0.5.5", default-features = false, features = ["ogg"] }
 serde = "1"
 serde_json = "1"
 # Lottie stickers drawn into frames (src/lottie.rs); already in the build through resvg.

@@ -7,12 +7,14 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod ogg_opus;
+
 pub fn is_audio(filename: &str, content_type: Option<&str>) -> bool {
     if content_type.is_some_and(|c| c.starts_with("audio/")) {
         return true;
     }
     let f = filename.to_ascii_lowercase();
-    [".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac"].iter().any(|e| f.ends_with(e))
+    [".mp3", ".wav", ".ogg", ".oga", ".opus", ".flac", ".m4a", ".aac"].iter().any(|e| f.ends_with(e))
 }
 
 /// Decode audio bytes. Symphonia can't always sniff a bare MP3 (no ID3 tag, which
@@ -29,6 +31,64 @@ fn decode(bytes: Arc<[u8]>) -> Result<Decoder<Cursor<Arc<[u8]>>>, String> {
         }
     }
     Err(first)
+}
+
+fn decode_attachment(bytes: Arc<[u8]>) -> Result<Box<dyn Source + Send>, String> {
+    match decode(bytes.clone()) {
+        Ok(decoder) => Ok(Box::new(decoder)),
+        Err(_) if bytes.starts_with(b"OggS") => ogg_opus::OpusSource::open(bytes).map(|d| Box::new(d) as Box<dyn Source + Send>),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    #[test]
+    fn ogg_opus_attachment_plays_to_the_end_and_seeks() {
+        let bytes = include_bytes!("../tests/fixtures/tone-opus.ogg");
+        let mut source = decode_attachment(Arc::from(bytes.as_slice())).expect("Opus attachment is playable");
+        assert_eq!(source.channels().get(), 2);
+        assert_eq!(source.sample_rate().get(), 48_000);
+        assert_eq!(source.total_duration(), Some(Duration::from_millis(2350)));
+        assert!(source.by_ref().take(9600).any(|s| s.abs() > 0.01));
+        source.try_seek(Duration::from_millis(1500)).expect("seek within Opus attachment");
+        let tail: Vec<_> = source.by_ref().collect();
+        assert_eq!(tail.len(), 81_600);
+        assert!(tail.iter().any(|s| s.abs() > 0.01));
+        source.try_seek(Duration::ZERO).expect("seek back to the start");
+        assert_eq!(source.count(), 225_600);
+    }
+
+    #[test]
+    fn ogg_vorbis_attachment_still_decodes() {
+        let bytes = include_bytes!("../tests/fixtures/tone-vorbis.ogg");
+        let mut source = decode_attachment(Arc::from(bytes.as_slice())).expect("Vorbis attachment is playable");
+        assert!(source.by_ref().take(12_000).any(|s| s.abs() > 0.01));
+    }
+
+    #[test]
+    fn short_ogg_opus_attachment_keeps_its_audio_and_duration() {
+        let bytes = include_bytes!("../tests/fixtures/tone-opus-short.ogg");
+        let mut source = decode_attachment(Arc::from(bytes.as_slice())).expect("short Opus attachment is playable");
+        assert_eq!(source.channels().get(), 1);
+        assert_eq!(source.total_duration(), Some(Duration::from_millis(250)));
+        let pcm: Vec<_> = source.by_ref().collect();
+        assert_eq!(pcm.len(), 12_000);
+        assert!(pcm.iter().any(|s| s.abs() > 0.01));
+        source.try_seek(Duration::from_millis(125)).expect("seek within short Opus attachment");
+        assert_eq!(source.count(), 6_000);
+    }
+
+    #[test]
+    fn audio_attachment_is_recognized_from_ogg_filename() {
+        for extension in ["OGG", "oga", "opus"] {
+            assert!(is_audio(&format!("voice.{extension}"), Some("application/ogg")));
+        }
+        assert!(!is_audio("video.ogv", Some("video/ogg")));
+        assert!(decode_attachment(Arc::from(&b"OggS truncated header"[..])).is_err());
+    }
 }
 
 pub struct Playing {
@@ -217,7 +277,7 @@ impl AudioPlayer {
             self.output = Some(out);
         }
         let output = self.output.as_ref().expect("output initialised");
-        let decoder = decode(bytes).map_err(|e| format!("Can't play this file: {e}"))?;
+        let decoder = decode_attachment(bytes).map_err(|e| format!("Can't play this file: {e}"))?;
         let duration = decoder.total_duration();
         let sink = Sink::connect_new(output.mixer());
         sink.set_volume(if self.muted { 0.0 } else { 1.0 });
