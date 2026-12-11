@@ -82,6 +82,10 @@ administrator rights needed.
   `sudo dnf install webkit2gtk4.1` on Fedora, `sudo pacman -S webkit2gtk-4.1` on Arch.
 - Chat, voice calls and everything else work; Go Live screen sharing and the camera are
   Windows-only for now. On a Wayland desktop RustCord runs through XWayland.
+- To play video attachments and directly hosted embeds inside the chat, install libmpv:
+  `sudo apt install libmpv2` on Debian 12+ and Ubuntu 24.04+, or `sudo apt install libmpv1`
+  on Ubuntu 22.04. Fedora uses `mpv-libs`; Arch uses `mpv`.
+  Restart RustCord after installing it. Other features do not require libmpv.
 - RustCord has a notification-area icon, and closing the window leaves it running there, as
   Discord does (turn that off in System → General → Minimize RustCord to System Tray). KDE, XFCE
   and Cinnamon show the icon out of the box; on GNOME, install the AppIndicator extension first.

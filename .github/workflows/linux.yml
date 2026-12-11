@@ -65,6 +65,11 @@ jobs:
       - name: Test
         run: cargo test --locked -p discord -p rencord -p voice -p rustcord
 
+      - name: Test inline video over HTTP
+        run: |
+          sudo apt-get install -y --no-install-recommends libmpv1 ffmpeg
+          python3 packaging/linux/test-inline-video.py
+
   release:
     # The only job that may write to the repository: it attaches what `build`
     # made, and runs nothing from the repository itself.

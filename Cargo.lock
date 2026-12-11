@@ -5561,6 +5561,7 @@ dependencies = [
  "keyring",
  "ksni",
  "libc",
+ "libloading",
  "libmimalloc-sys",
  "log",
  "memmap2",

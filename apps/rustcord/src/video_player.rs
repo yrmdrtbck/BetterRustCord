@@ -1,6 +1,6 @@
 //! Discord's inline video player, natively: video attachments and embeds that
-//! carry a real video file (`embed.video.proxy_url`). Windows' Media
-//! Foundation reads the video straight from its address (streaming it, with
+//! carry a real video file (`embed.video.proxy_url`). Linux uses libmpv.
+//! Windows' Media Foundation reads the video straight from its address (with
 //! range requests for seeking), so playback starts without waiting for a
 //! download and the file is never held in RustCord's memory. The picture is
 //! decoded at real speed on one thread, the sound on another as the audio
@@ -12,14 +12,22 @@
 use crate::audio::AudioPlayer;
 use eframe::egui::{self, ColorImage};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
+#[cfg(windows)]
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(windows, all(test, target_os = "linux")))]
+use std::time::Instant;
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 /// Largest frame kept (bigger videos are scaled down while decoding).
 const MAX_W: usize = 1280;
 const MAX_H: usize = 720;
 /// Decoded sound waiting to be played: this many blocks at most (~0.5 s).
+#[cfg(windows)]
 const AUDIO_QUEUE: usize = 24;
 
 #[derive(Default)]
@@ -41,12 +49,15 @@ struct Shared {
 struct Ctl {
     stop: AtomicBool,
     paused: AtomicBool,
+    #[cfg(target_os = "linux")]
+    muted: AtomicBool,
     /// Position (seconds) the picture should jump to.
     seek: Mutex<Option<f64>>,
     /// Bumped on every seek: sound decoded for an older position is dropped.
     audio_gen: AtomicU64,
     /// Where the sound should resume: (seconds, generation). Set when the
     /// picture has caught up with a seek, so the two restart together.
+    #[cfg(windows)]
     audio_seek: Mutex<Option<(f64, u64)>>,
 }
 
@@ -79,6 +90,7 @@ impl Drop for VideoPlayer {
     }
 }
 
+#[cfg(windows)]
 fn fit(w: usize, h: usize, rgba: Vec<u8>) -> ColorImage {
     let scale = (MAX_W as f32 / w as f32).min(MAX_H as f32 / h as f32);
     if scale >= 1.0 {
@@ -151,6 +163,8 @@ impl VideoPlayer {
     pub fn start(ctx: &egui::Context, url: String, muted: bool) -> Self {
         let shared = Arc::new(Mutex::new(Shared { loading: true, ..Default::default() }));
         let ctl = Arc::new(Ctl::default());
+        #[cfg(target_os = "linux")]
+        ctl.muted.store(muted, Ordering::Relaxed);
         let (sh, c, ctx2, u) = (shared.clone(), ctl.clone(), ctx.clone(), url.clone());
         let _ = std::thread::Builder::new().name("rustcord-video".into()).spawn(move || {
             if let Err(e) = run(&u, &sh, &c, &ctx2) {
@@ -247,6 +261,7 @@ impl VideoPlayer {
         if let Ok(mut s) = self.ctl.seek.lock() {
             *s = Some(secs);
         }
+        #[cfg(not(target_os = "linux"))]
         if let Ok(mut s) = self.shared.lock() {
             s.position = secs;
         }
@@ -254,6 +269,8 @@ impl VideoPlayer {
 
     pub fn toggle_mute(&mut self) {
         self.muted = !self.muted;
+        #[cfg(target_os = "linux")]
+        self.ctl.muted.store(self.muted, Ordering::Relaxed);
         if let Some(s) = &self.sink {
             s.set_volume(if self.muted { 0.0 } else { 1.0 });
         }
@@ -273,16 +290,19 @@ pub fn clear_temp() {
 }
 
 /// A downloaded copy stops here (Discord's biggest uploads are 500 MB).
+#[cfg(windows)]
 const MAX_VIDEO_DOWNLOAD: u64 = 1024 * 1024 * 1024;
 
 /// The temporary copy's extension: the link's, when it is a video format
 /// Windows plays (it picks the reader by it), else mp4. Never anything else.
+#[cfg(windows)]
 fn video_extension(url: &str) -> &'static str {
     let ext = url.split(['?', '#']).next().and_then(|p| p.rsplit('.').next()).unwrap_or_default().to_ascii_lowercase();
     ["mp4", "m4v", "mov", "webm", "mkv", "avi"].into_iter().find(|e| *e == ext).unwrap_or("mp4")
 }
 
 /// Download `url` to a temporary file, in pieces (never whole in memory).
+#[cfg(windows)]
 fn download_to_file(url: &str, stop: &AtomicBool) -> Result<String, String> {
     use std::io::Write;
     let dir = temp_dir().ok_or("no cache folder")?;
@@ -309,6 +329,7 @@ fn download_to_file(url: &str, stop: &AtomicBool) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+#[cfg(windows)]
 fn run(url: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
     // Stream it; if Windows can't open the address itself, fall back to a
     // downloaded copy on disk.
@@ -411,9 +432,6 @@ fn spawn_audio(source: String, shared: Arc<Mutex<Shared>>, ctl: Arc<Ctl>) {
     });
 }
 
-#[cfg(not(windows))]
-fn spawn_audio(_: String, _: Arc<Mutex<Shared>>, _: Arc<Ctl>) {}
-
 /// Decode from the start (or the pending seek) to the end, at real speed.
 #[cfg(windows)]
 fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
@@ -489,9 +507,14 @@ fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &eg
     crate::video::mp4_frames_ctl(crate::video::MediaSrc::Url(source), &fit, &mut seek, &mut on_duration, &mut on_frame)
 }
 
-#[cfg(not(windows))]
-fn play_once(_: &str, _: &Arc<Mutex<Shared>>, _: &Arc<Ctl>, _: &egui::Context) -> Result<(), String> {
-    Err("Videos play on Windows only for now.".into())
+#[cfg(target_os = "linux")]
+fn run(url: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
+    linux::run(url, shared, ctl, ctx)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn run(_: &str, _: &Arc<Mutex<Shared>>, _: &Arc<Ctl>, _: &egui::Context) -> Result<(), String> {
+    Err("Inline videos are not supported on this platform yet.".into())
 }
 
 /// Is this attachment a video Discord would play inline?
@@ -510,5 +533,51 @@ pub fn fmt_time(secs: f64) -> String {
         format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
     } else {
         format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires libmpv and the HTTP fixture from packaging/linux/test-inline-video.py"]
+    fn linux_inline_player_decodes_http_video() {
+        let url = std::env::var("RUSTCORD_TEST_VIDEO_URL").expect("run packaging/linux/test-inline-video.py");
+        let ctx = egui::Context::default();
+        let mut player = VideoPlayer::start(&ctx, url, true);
+        let until = Instant::now() + Duration::from_secs(12);
+        let advance = |player: &VideoPlayer, pred: &dyn Fn(&Shared) -> bool| loop {
+            let s = player.shared.lock().unwrap();
+            assert!(s.error.is_none(), "inline playback failed: {:?}", s.error);
+            if pred(&s) { break; }
+            assert!(Instant::now() < until, "inline playback stalled at {}", s.position);
+            drop(s);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        advance(&player, &|s| !s.loading && s.frame.as_ref().is_some_and(|im| {
+            im.size == [160, 90] && im.pixels.iter().any(|p| *p != egui::Color32::BLACK)
+        }) && s.duration.is_some_and(|d| d >= 3.9));
+        let mut audio = AudioPlayer::default();
+        player.pump(&ctx, &mut audio);
+        assert_eq!(player.texture.as_ref().map(egui::TextureHandle::size), Some([160, 90]));
+        player.toggle();
+        player.seek(0.5);
+        advance(&player, &|s| s.position >= 1.99 && s.position < 2.2);
+        assert!(!player.state().playing);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(player.state().position < 2.2);
+        player.toggle_mute();
+        player.toggle();
+        advance(&player, &|s| s.finished);
+        player.toggle();
+        advance(&player, &|s| !s.finished && s.position < 0.8);
+    }
+
+    #[test]
+    fn linux_inline_player_rejects_non_http_sources() {
+        let ctx = egui::Context::default();
+        let error = linux::run("file:///some/local/video.mp4", &Mutex::new(Shared::default()), &Ctl::default(), &ctx).unwrap_err();
+        assert!(error.contains("HTTP or HTTPS"));
     }
 }
