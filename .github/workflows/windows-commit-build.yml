@@ -1,19 +1,21 @@
-name: Windows commit build
+name: Windows and Linux commit build
 
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions: {}
 
 jobs:
-  package:
-    # Source-only rollout: remove the literal guard after native Windows sign-off.
+  windows:
+    # Manual branch runs build artifacts without access to the release job.
     if: >-
-      false && github.repository == 'yrmdrtbck/BetterRustCord' &&
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch') ||
+      (github.repository == 'yrmdrtbck/BetterRustCord' &&
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       !github.event.deleted && github.sha == github.event.after &&
-      vars.BETTERRUSTCORD_WINDOWS_RELEASES == 'true'
+      vars.BETTERRUSTCORD_WINDOWS_RELEASES == 'true')
     runs-on: windows-2022
     timeout-minutes: 90
     permissions:
@@ -35,7 +37,7 @@ jobs:
         run: |
           $actual = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $actual -cne $env:BETTERRUSTCORD_BUILD_SHA -or $actual -cnotmatch '^[0-9a-f]{40}$') {
-            throw 'Checkout does not match the full push SHA'
+            throw 'Checkout does not match the full event SHA'
           }
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
 
@@ -63,7 +65,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git diff --exit-code HEAD -- Cargo.lock
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -B .github/scripts/publish_windows_build.py verify dist $app.version
+          python -B .github/scripts/publish_windows_build.py verify-windows dist $app.version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "version=$($app.version)" >> $env:GITHUB_OUTPUT
 
@@ -76,9 +78,118 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  linux:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch') ||
+      (github.repository == 'yrmdrtbck/BetterRustCord' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      !github.event.deleted && github.sha == github.event.after &&
+      vars.BETTERRUSTCORD_WINDOWS_RELEASES == 'true')
+    # Match the existing Linux build's WebKitGTK/glibc baseline.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.bundle.outputs.artifact-id }}
+    env:
+      BETTERRUSTCORD_BUILD_SHA: ${{ github.sha }}
+      RUSTUP_TOOLCHAIN: stable-x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify revision and install Linux build dependencies
+        run: |
+          [[ "$BETTERRUSTCORD_BUILD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$BETTERRUSTCORD_BUILD_SHA"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake nasm \
+            libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libasound2-dev libdbus-1-dev libssl-dev libxdo-dev
+
+      - name: Test release tooling and RustCord
+        run: |
+          python3 -B -m unittest discover -s .github/scripts -v
+          cargo test --locked -p discord -p rencord -p voice -p rustcord
+
+      - name: Build and verify the raw Linux executable
+        env:
+          RUSTCORD_REGISTRY_URL: ${{ secrets.RUSTCORD_REGISTRY_URL }}
+        run: |
+          cargo build --locked --release -p rustcord --target x86_64-unknown-linux-gnu
+          git diff --exit-code HEAD -- Cargo.lock
+          mkdir dist
+          install -m 0755 target/x86_64-unknown-linux-gnu/release/rustcord dist/BetterRustCord-linux-x86_64
+          (cd dist && sha256sum BetterRustCord-linux-x86_64 > BetterRustCord-linux-x86_64.sha256)
+          python3 -B .github/scripts/publish_windows_build.py verify-linux dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: bundle
+        with:
+          name: linux-${{ github.sha }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  verify:
+    needs: [windows, linux]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.bundle.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Require both platform jobs' exact artifact IDs
+        env:
+          WINDOWS_ID: ${{ needs.windows.outputs.artifact-id }}
+          LINUX_ID: ${{ needs.linux.outputs.artifact-id }}
+        run: '[[ "$WINDOWS_ID" =~ ^[0-9]+$ && "$LINUX_ID" =~ ^[0-9]+$ && "$WINDOWS_ID" != "$LINUX_ID" ]]'
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.windows.outputs.artifact-id }},${{ needs.linux.outputs.artifact-id }}
+          path: bundle
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Verify both pairs together without publishing
+        env:
+          VERSION: ${{ needs.windows.outputs.version }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -B .github/scripts/publish_windows_build.py verify bundle "$VERSION"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: bundle
+        with:
+          name: commit-build-${{ github.sha }}-${{ github.run_attempt }}
+          path: bundle/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
   publish:
-    needs: package
-    runs-on: ubuntu-24.04
+    needs: [windows, verify]
+    # Source-only rollout: remove the literal guard only after approval/sign-off.
+    if: >-
+      false && github.repository == 'yrmdrtbck/BetterRustCord' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      !github.event.deleted && github.sha == github.event.after &&
+      vars.BETTERRUSTCORD_WINDOWS_RELEASES == 'true'
+    runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:
       contents: write
@@ -93,21 +204,21 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts
 
-      - name: Require the package job's artifact ID
+      - name: Require the verification job's exact artifact ID
         env:
-          ARTIFACT_ID: ${{ needs.package.outputs.artifact-id }}
+          ARTIFACT_ID: ${{ needs.verify.outputs.artifact-id }}
         run: '[[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]'
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          artifact-ids: ${{ needs.package.outputs.artifact-id }}
+          artifact-ids: ${{ needs.verify.outputs.artifact-id }}
           path: bundle
           digest-mismatch: error
 
       - name: Publish only a complete SHA-bound release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.package.outputs.version }}
+          VERSION: ${{ needs.windows.outputs.version }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 -B .github/scripts/publish_windows_build.py publish bundle "$VERSION"

@@ -1,6 +1,6 @@
 # Builds RustCord for Linux on GitHub's machines. Every push gets a download
-# under the run's "Artifacts"; a published release also gets the .tar.gz
-# attached next to the Windows installer.
+# under the run's "Artifacts"; regular published releases also get the .tar.gz.
+# The separate commit-build workflow owns build-* prereleases and their assets.
 name: Linux build
 
 on:
@@ -76,7 +76,7 @@ jobs:
     needs: build
     # As before, the build is attached even when a later step of `build` (the
     # tests) failed. Without a build there is nothing to download, and this fails.
-    if: ${{ !cancelled() && github.event_name == 'release' }}
+    if: ${{ !cancelled() && github.event_name == 'release' && !startsWith(github.event.release.tag_name, 'build-') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

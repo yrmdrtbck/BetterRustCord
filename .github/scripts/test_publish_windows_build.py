@@ -13,6 +13,9 @@ from publish_windows_build import check_bundle, publish
 SHA = 'a' * 40
 OTHER = 'b' * 40
 TAG = 'build-' + SHA
+LINUX_NAME = 'BetterRustCord-linux-x86_64'
+# Minimal ELF64 little-endian x86-64 ET_DYN header (a PIE uses ET_DYN).
+ELF = bytes.fromhex('7f454c4602010100000000000000000003003e0001000000') + bytes(40)
 
 
 def make_bundle(root, content=b'MZinstaller'):
@@ -24,14 +27,53 @@ def make_bundle(root, content=b'MZinstaller'):
     return installer, checksum
 
 
+def make_linux_bundle(root, content=ELF):
+    executable = root / LINUX_NAME
+    executable.write_bytes(content)
+    checksum = root / (LINUX_NAME + '.sha256')
+    digest = hashlib.sha256(content).hexdigest()
+    checksum.write_bytes(f'{digest}  {LINUX_NAME}\n'.encode('ascii'))
+    return executable, checksum
+
+
 class BundleTest(unittest.TestCase):
+    def test_build_output_requires_exact_windows_and_linux_pairs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            windows = make_bundle(root)
+            with self.assertRaisesRegex(ValueError, 'exactly'):
+                check_bundle(root, '0.4.43')
+            linux = make_linux_bundle(root)
+            self.assertEqual(check_bundle(root, '0.4.43'), windows + linux)
+            (root / 'extra').touch()
+            with self.assertRaisesRegex(ValueError, 'exactly'):
+                check_bundle(root, '0.4.43')
+
     def test_build_installer_output_and_checksum(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             installer, checksum = make_bundle(root)
-            self.assertEqual(list(check_bundle(root, '0.4.43')), [installer, checksum])
+            linux = make_linux_bundle(root)
+            self.assertEqual(check_bundle(root, '0.4.43'), (installer, checksum, *linux))
             installer.write_bytes(b'MZchanged')
             with self.assertRaisesRegex(ValueError, 'checksum'):
+                check_bundle(root, '0.4.43')
+
+    def test_linux_executable_rejects_wrong_architecture_even_with_valid_checksum(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_bundle(root)
+            make_linux_bundle(root, ELF[:18] + b'\xb7\x00' + ELF[20:])  # AArch64
+            with self.assertRaisesRegex(ValueError, 'x86-64 ELF'):
+                check_bundle(root, '0.4.43')
+
+    def test_linux_sidecar_rejects_a_different_filename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_bundle(root)
+            _, checksum = make_linux_bundle(root)
+            checksum.write_bytes(checksum.read_bytes().replace(LINUX_NAME.encode(), b'rustcord'))
+            with self.assertRaisesRegex(ValueError, LINUX_NAME + ' checksum'):
                 check_bundle(root, '0.4.43')
 
 
@@ -82,13 +124,13 @@ class ReleaseAPI:
             name, = parse_qs(urlsplit(path).query)['name']
             assert name == upload.name and name not in self.assets
             asset = {'name': name, 'id': len(self.assets) + 1}
-            if name.endswith('.sha256') and self.fail_sidecar:
+            if name == LINUX_NAME + '.sha256' and self.fail_sidecar:
                 self.assets[name] = dict(asset, state='starter', size=0)
                 raise ValueError('upload interrupted')
             data = upload.read_bytes()
             asset.update(state='uploaded', size=len(data), digest='sha256:' + hashlib.sha256(data).hexdigest())
             self.assets[name] = asset
-            if self.advance_main and name.endswith('.sha256'):
+            if self.advance_main and name == LINUX_NAME + '.sha256':
                 self.main = OTHER
             return asset.copy()
         if method == 'DELETE' and path.startswith('releases/assets/'):
@@ -98,7 +140,9 @@ class ReleaseAPI:
             del self.assets[name]
             return None
         if (method, path) == ('PATCH', 'releases/1'):
-            assert self.release is not None and self.release['draft'] and len(self.assets) == 2
+            assert self.release is not None and self.release['draft']
+            assert set(self.assets) == {'RustCordSetup-0.4.43.exe', 'RustCordSetup-0.4.43.exe.sha256',
+                                       LINUX_NAME, LINUX_NAME + '.sha256'}
             assert self.tag == self.main == SHA
             assert payload is not None
             assert payload == {'draft': False, 'prerelease': True, 'make_latest': 'false'}
@@ -109,17 +153,23 @@ class ReleaseAPI:
 
 class PublicationTest(unittest.TestCase):
     def setUp(self):
-        self.enterContext(redirect_stdout(io.StringIO()))
+        capture = redirect_stdout(io.StringIO())
+        capture.__enter__()
+        self.addCleanup(capture.__exit__, None, None, None)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.bundle = make_bundle(self.root)
+        make_bundle(self.root)
+        make_linux_bundle(self.root)
+        self.bundle = check_bundle(self.root, '0.4.43')
         self.api = ReleaseAPI()
 
     def test_published_retry_does_not_replace_assets_even_if_rebuild_differs(self):
         publish(self.api, SHA, '100', self.bundle)
         writes = self.api.writes.copy()
-        publish(self.api, SHA, '101', make_bundle(self.root, b'MZnew build'))
+        make_bundle(self.root, b'MZnew build')
+        make_linux_bundle(self.root, ELF + b'new build')
+        publish(self.api, SHA, '101', check_bundle(self.root, '0.4.43'))
         self.assertEqual(self.api.writes, writes)
 
     def test_retry_resumes_an_interrupted_upload_without_replacing_installer(self):
@@ -129,11 +179,13 @@ class PublicationTest(unittest.TestCase):
         assert self.api.release is not None
         self.assertTrue(self.api.release['draft'])
         self.assertIsNone(self.api.tag)
-        initial = self.api.assets[self.bundle[0].name].copy()
+        initial = {name: asset.copy() for name, asset in self.api.assets.items() if asset['state'] == 'uploaded'}
+        self.assertIn(LINUX_NAME, initial)
         self.api.fail_sidecar = False
         publish(self.api, SHA, '100', self.bundle)
         self.assertFalse(self.api.release['draft'])
-        self.assertEqual(self.api.assets[self.bundle[0].name], initial)
+        self.assertEqual({name: self.api.assets[name] for name in initial}, initial)
+        self.assertEqual(sum(method == 'POST' and '/assets?' in path for method, path in self.api.writes), 5)
 
     def test_wrong_tag_never_writes(self):
         self.api.tag = OTHER
@@ -172,6 +224,24 @@ class PublicationTest(unittest.TestCase):
         self.api.assets[self.bundle[1].name]['digest'] = 'sha256:' + SHA
         writes = self.api.writes.copy()
         with self.assertRaisesRegex(ValueError, 'checksum disagree'):
+            publish(self.api, SHA, '100', self.bundle)
+        self.assertEqual(self.api.writes, writes)
+
+
+    def test_published_invalid_linux_sidecar_is_not_accepted_or_replaced(self):
+        publish(self.api, SHA, '100', self.bundle)
+        self.api.assets[LINUX_NAME + '.sha256']['digest'] = 'sha256:' + 'b' * 64
+        writes = self.api.writes.copy()
+        with self.assertRaisesRegex(ValueError, LINUX_NAME + '.*checksum disagree'):
+            publish(self.api, SHA, '100', self.bundle)
+        self.assertEqual(self.api.writes, writes)
+
+    def test_published_windows_only_release_is_not_accepted_or_replaced(self):
+        publish(self.api, SHA, '100', self.bundle)
+        del self.api.assets[LINUX_NAME]
+        del self.api.assets[LINUX_NAME + '.sha256']
+        writes = self.api.writes.copy()
+        with self.assertRaisesRegex(ValueError, 'unexpected release assets'):
             publish(self.api, SHA, '100', self.bundle)
         self.assertEqual(self.api.writes, writes)
 

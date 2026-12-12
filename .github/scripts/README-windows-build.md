@@ -1,37 +1,52 @@
-# Windows builds from BetterRustCord main
+# Windows and Linux builds from BetterRustCord main
 
-[Windows commit build](../workflows/windows-commit-build.yml) is held for a
-source-only rollout: its package job starts with a literal `false &&` guard,
-so neither packaging nor publication can run even if a repository variable is set.
-After removing that guard, an unset `BETTERRUSTCORD_WINDOWS_RELEASES` still skips
-both jobs. The package job also requires `github.repository == 'yrmdrtbck/BetterRustCord'`,
-`github.event_name == 'push'`, `github.ref == 'refs/heads/main'`,
-`!github.event.deleted`, `github.sha == github.event.after`, and
-`vars.BETTERRUSTCORD_WINDOWS_RELEASES == 'true'`. There are no PR, tag, or manual
-triggers. Publication requires a successful package job and its exact artifact ID.
+[Windows and Linux commit build](../workflows/windows-commit-build.yml) keeps
+publication disabled with a literal `false &&` guard on the `publish` job.
+That job also requires a non-deleted push to `yrmdrtbck/BetterRustCord`'s `main`,
+the event's exact `after` SHA, and the repository variable
+`BETTERRUSTCORD_WINDOWS_RELEASES` set to `true`. The legacy variable name now
+governs the combined release. With it unset, push runs skip both builds.
+
+For artifact-only testing, use **Actions → Windows and Linux commit build → Run
+workflow**, selecting a branch. GitHub requires the workflow on the default
+branch before it can be manually dispatched. Manual runs do not need the
+repository variable and cannot publish even after the literal guard is removed.
+Download `commit-build-<full SHA>-<run attempt>` from the run's artifacts.
+The zip contains the four verified release files; after extracting, restore the
+Linux executable bit with `chmod +x BetterRustCord-linux-x86_64` if needed.
 
 For user-facing discovery and the one-time manual install from an older client,
 see [BetterRustCord Windows commit builds](../../README.md#betterrustcord-windows-commit-builds).
 
 ## Release contract
 
-- The package job checks out the exact push SHA and exposes it to Cargo as
-  `BETTERRUSTCORD_BUILD_SHA` (40 lowercase hex characters). It runs the Rust
-  tests before executing the existing `build-installer.cmd` on Windows x64 MSVC.
+- Both build jobs check out the exact event SHA, pass it to Cargo as
+  `BETTERRUSTCORD_BUILD_SHA` (40 lowercase hex characters), and run the publisher
+  and Rust tests before packaging. Windows uses the existing `build-installer.cmd`
+  on Windows x64 MSVC. Linux builds for `x86_64-unknown-linux-gnu` on Ubuntu 22.04,
+  the same baseline as the separate Linux tarball workflow.
 - `build-<full SHA>` points directly to that commit. The release is a prerelease,
-  never marked latest. Its only uploaded assets are `RustCordSetup-<Cargo
-  version>.exe` and `RustCordSetup-<Cargo version>.exe.sha256`. The sidecar is
-  the lowercase SHA-256, two spaces, and the installer filename, then a newline.
-- The publish job only accepts the checked bundle from the same workflow run.
+  never marked latest. Its only uploaded assets are:
+  - `RustCordSetup-<Cargo version>.exe`
+  - `RustCordSetup-<Cargo version>.exe.sha256`
+  - `BetterRustCord-linux-x86_64` (raw x86-64 ELF, not a tarball)
+  - `BetterRustCord-linux-x86_64.sha256`
+
+  Each sidecar is the lowercase SHA-256, two spaces, the exact executable
+  filename, and a newline (LF or CRLF). The legacy Linux workflow will not
+  attach tarballs to any `build-*` release.
+- A read-only job verifies the exact two same-run artifact IDs and both pairs
+  together. The publish job downloads only that job's verified bundle by ID.
   It checks the current `main` tip before creating a release and again immediately
-  before publishing, verifies both assets on the draft, and reads back the
+  before publishing, verifies all four assets on the draft, and reads back the
   published tag, checksums, and immutability. GitHub does not provide an atomic
   “publish if branch tip still matches” operation, so a push in the final API
   request window can still advance `main`; the resulting tag remains pinned.
 - On interruption, rerun **failed jobs** within the artifact retention period.
   A matching draft from the same run is resumed; a partial `starter` upload
-  can be removed and retried. Published assets are never replaced. Conflicting
-  drafts or differing already-uploaded bytes fail closed. If the original
+  can be removed and retried. Published assets are never replaced. Published
+  releases missing either platform, conflicting drafts, or differing
+  already-uploaded draft bytes fail closed. If the original
   artifact is gone, inspect the draft manually before deleting it or retrying.
 
 ## Before enabling publication
@@ -73,12 +88,18 @@ and local validation are not authorization to change settings or publish a relea
      or an installer that never starts does not exercise this recovery path.
    - Record the tested commits, Windows version, and evidence for both outcomes.
      Keep publication disabled if either check is missing or fails.
-4. **Activate only after approval and verification.** Remove the literal
-   `false &&` guard and set the repository Actions variable
+4. **Smoke test the Linux artifact on native Linux x86-64.** On Ubuntu 22.04,
+   check the downloaded sidecar with `sha256sum -c BetterRustCord-linux-x86_64.sha256`,
+   set the executable bit, and launch the verified raw binary with the normal
+   runtime dependencies. Confirm it runs from a disposable install and record
+   the tested commit and system. A fixture ELF or only inspecting the header
+   does not verify launch compatibility.
+5. **Activate only after approval and verification.** Remove the literal
+   `false &&` guard from `publish` and set the repository Actions variable
    `BETTERRUSTCORD_WINDOWS_RELEASES` to `true` only with explicit rollout approval.
    A qualifying push to the fork's `main` is required. The optional
    `RUSTCORD_REGISTRY_URL` secret matches the existing build configuration. Monitor
-   the first run for packaging success and exact tag, installer, checksum and
+   the first run for packaging success and exact tag, both executable/checksum pairs and
    immutability readback before directing users to the release. Do not offer a
    build that fails those checks. Unset the variable to gate future runs; this
    does not cancel jobs already running or withdraw existing releases.

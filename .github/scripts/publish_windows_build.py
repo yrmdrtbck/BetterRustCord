@@ -1,4 +1,4 @@
-"""Validate the installer bundle and publish an immutable, SHA-bound release."""
+"""Validate Windows/Linux build bundles and publish an immutable, SHA-bound release."""
 
 import hashlib
 import json
@@ -10,6 +10,9 @@ from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+LINUX_NAME = 'BetterRustCord-linux-x86_64'
 
 
 def require(condition, message):
@@ -29,21 +32,36 @@ def checksum_lines(name, digest):
 
 
 def sha256(path):
+    digest = hashlib.sha256()
     with path.open('rb') as file:
-        return hashlib.file_digest(file, 'sha256').hexdigest()
+        for chunk in iter(lambda: file.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_entries(root, names):
+    entries = tuple(root / name for binary in names for name in (binary, binary + '.sha256'))
+    require(set(root.iterdir()) == set(entries), 'expected exactly: ' + ', '.join(p.name for p in entries))
+    require(all(p.is_file() and not p.is_symlink() for p in entries),
+            'bundle entries must be regular files')
+    for binary, checksum in zip(entries[::2], entries[1::2]):
+        with binary.open('rb') as file:
+            header = file.read(64)
+        if binary.name == LINUX_NAME:
+            # ELF64, little-endian, current ELF version, ET_EXEC or ET_DYN (PIE), EM_X86_64.
+            require(len(header) == 64 and header.startswith(b'\x7fELF\x02\x01\x01')
+                    and header[16:18] in (b'\x02\x00', b'\x03\x00') and header[18:20] == b'\x3e\x00',
+                    'Linux binary is not an x86-64 ELF executable')
+        else:
+            require(header.startswith(b'MZ'), 'installer is not a Windows executable')
+        require(checksum.stat().st_size < 256
+                and checksum.read_bytes() in checksum_lines(binary.name, sha256(binary)),
+                f'{binary.name} checksum does not match')
+    return entries
 
 
 def check_bundle(root, version):
-    name = installer_name(version)
-    installer, checksum = root / name, root / (name + '.sha256')
-    require(set(root.iterdir()) == {installer, checksum}, 'expected exactly the installer and checksum')
-    require(all(p.is_file() and not p.is_symlink() for p in (installer, checksum)),
-            'bundle entries must be regular files')
-    with installer.open('rb') as file:
-        require(file.read(2) == b'MZ', 'installer is not a Windows executable')
-    require(checksum.stat().st_size < 256 and checksum.read_bytes() in checksum_lines(name, sha256(installer)),
-            'installer checksum does not match')
-    return installer, checksum
+    return check_entries(root, (installer_name(version), LINUX_NAME))
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -103,24 +121,29 @@ def asset_matches(asset, path):
 
 
 def check_published_assets(assets, name):
-    require(len(assets) == 2, 'published release does not have exactly two assets')
-    exe, sidecar = sorted(assets, key=lambda a: a['name'])
-    require(exe['name'] == name and sidecar['name'] == name + '.sha256', 'unexpected release assets')
+    binaries = (name, LINUX_NAME)
+    by_name = {asset['name']: asset for asset in assets}
+    expected = {entry for binary in binaries for entry in (binary, binary + '.sha256')}
+    require(len(assets) == len(expected) and by_name.keys() == expected, 'unexpected release assets')
     require(all(a['state'] == 'uploaded' and a['size'] > 0 for a in assets), 'incomplete release assets')
-    digest = exe.get('digest') or ''
-    require(re.fullmatch(r'sha256:[0-9a-f]{64}', digest), 'published installer has no SHA-256 digest')
-    require(any(sidecar['size'] == len(line) and sidecar.get('digest') == 'sha256:' + hashlib.sha256(line).hexdigest()
-                for line in checksum_lines(name, digest.removeprefix('sha256:'))),
-            'published installer and checksum disagree')
+    for binary in binaries:
+        digest = by_name[binary].get('digest') or ''
+        require(re.fullmatch(r'sha256:[0-9a-f]{64}', digest), f'published {binary} has no SHA-256 digest')
+        sidecar = by_name[binary + '.sha256']
+        require(any(sidecar['size'] == len(line)
+                    and sidecar.get('digest') == 'sha256:' + hashlib.sha256(line).hexdigest()
+                    for line in checksum_lines(binary, digest.removeprefix('sha256:'))),
+                f'published {binary} and checksum disagree')
 
 
 def publish(api, sha, run_id, bundle):
     require(re.fullmatch(r'[0-9a-f]{40}', sha), 'expected a full source SHA')
     require(re.fullmatch(r'[0-9]+', run_id), 'invalid Actions run ID')
-    installer, _ = bundle
+    installer = bundle[0]
     tag = f'build-{sha}'
     tag_ref = f'refs/tags/{tag}'
-    body = f'Windows x64 installer for commit `{sha}`.\n\n<!-- windows-commit-build run:{run_id} -->'
+    body = (f'Windows x64 installer and Linux x86-64 executable for commit `{sha}`.\n\n'
+            f'<!-- windows-linux-commit-build run:{run_id} -->')
 
     def current_main():
         return api.request('GET', 'git/ref/heads/main')['object']['sha'] == sha
@@ -172,7 +195,7 @@ def publish(api, sha, run_id, bundle):
         release = existing[0]
     else:
         release = api.request('POST', 'releases', payload={
-            'tag_name': tag, 'target_commitish': sha, 'name': f'Windows build {sha}',
+            'tag_name': tag, 'target_commitish': sha, 'name': f'Windows and Linux build {sha}',
             'body': body, 'draft': True, 'prerelease': True, 'make_latest': 'false',
         })
     check_release(release, draft=True)
@@ -215,16 +238,25 @@ def publish(api, sha, run_id, bundle):
 
 
 def main():
-    mode, location, version = sys.argv[1:]
-    bundle = check_bundle(Path(location), version)
-    if mode == 'publish':
+    args = sys.argv[1:]
+    usage = ('usage: publish_windows_build.py verify-linux DIR | '
+             '{verify-windows,verify,publish} DIR VERSION')
+    if len(args) == 2 and args[0] == 'verify-linux':
+        bundle = check_entries(Path(args[1]), (LINUX_NAME,))
+    elif len(args) == 3 and args[0] in ('verify-windows', 'verify', 'publish'):
+        mode, location, version = args
+        root = Path(location)
+        bundle = (check_entries(root, (installer_name(version),)) if mode == 'verify-windows'
+                  else check_bundle(root, version))
+    else:
+        sys.exit(usage)
+    if args[0] == 'publish':
         repository = os.environ['GITHUB_REPOSITORY']
         require(repository.lower() == 'yrmdrtbck/betterrustcord' and os.environ['GITHUB_REF'] == 'refs/heads/main'
                 and os.environ['GITHUB_EVENT_NAME'] == 'push', 'not an authorized fork main push')
         publish(GitHub(os.environ['GH_TOKEN'], repository), os.environ['GITHUB_SHA'], os.environ['GITHUB_RUN_ID'], bundle)
     else:
-        require(mode == 'verify', 'expected verify or publish')
-        print(f'Verified {bundle[0].name} and its SHA-256 checksum.')
+        print('Verified bundle: ' + ', '.join(path.name for path in bundle))
 
 
 if __name__ == '__main__':
