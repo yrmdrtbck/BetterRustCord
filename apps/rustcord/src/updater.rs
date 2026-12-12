@@ -1,6 +1,6 @@
-//! Updates for Windows copies installed with RustCordSetup. CI-marked builds
-//! discover the build for main; only a user click starts an asset download.
-//! Unmarked builds keep the legacy background version update behavior.
+//! Updates for managed installs. CI-marked builds discover the build for main;
+//! only a user click starts an asset download. Windows installs without a build
+//! SHA keep the legacy background version update behavior.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod linux;
 
 /// The latest published (not draft, not pre-release) release.
 const LATEST: &str = "https://api.github.com/repos/yrmdrtbck/BetterRustCord/releases/latest";
@@ -25,6 +28,72 @@ const MAX_INSTALLER: u64 = 512 * 1024 * 1024;
 const MAX_CHECKSUM: u64 = 1024;
 const EXE: &str = "rustcord.exe";
 const UNINSTALLER: &str = "rustcord-uninstall.exe";
+
+#[derive(Clone, Copy)]
+enum Platform {
+    Windows,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    LinuxX64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+const LINUX_ASSET: &str = "BetterRustCord-linux-x86_64";
+
+enum InstallTarget {
+    Windows(PathBuf),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Linux(linux::Managed),
+}
+
+impl InstallTarget {
+    fn platform(&self) -> Platform {
+        match self {
+            Self::Windows(_) => Platform::Windows,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Self::Linux(_) => Platform::LinuxX64,
+        }
+    }
+
+    fn exe(&self) -> PathBuf {
+        match self {
+            Self::Windows(dir) => dir.join(EXE),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Self::Linux(install) => install.exe(),
+        }
+    }
+
+    async fn download(&self, client: &reqwest::Client, package: &Package, set: &impl Fn(Status)) -> Result<tempfile::TempDir, String> {
+        match self {
+            Self::Windows(_) => download_package(client, package, None, SETUP_EXE, set).await,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Self::Linux(install) => {
+                let dir = install.dir();
+                let scratch = download_package(client, package, Some(&dir), LINUX_ASSET, set).await?;
+                linux::prepare(&scratch.path().join(LINUX_ASSET))?;
+                Ok(scratch)
+            }
+        }
+    }
+
+    fn install(&self, scratch: tempfile::TempDir, version: &str, set: &impl Fn(Status)) -> Result<(), String> {
+        match self {
+            Self::Windows(dir) => run_setup(scratch, dir, version, true, set),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Self::Linux(install) => {
+                set(Status::Installing(version.into()));
+                install.replace(&scratch.path().join(LINUX_ASSET))
+            }
+        }
+    }
+
+    fn legacy_dir(&self) -> Option<&Path> {
+        match self {
+            Self::Windows(dir) => Some(dir),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Self::Linux(_) => None,
+        }
+    }
+}
 
 #[derive(Clone, PartialEq)]
 pub enum Status {
@@ -74,14 +143,27 @@ pub struct Updater {
     status: Arc<Mutex<Status>>,
     enabled: bool,
     requests: Sender<Request>,
-    dir: PathBuf,
+    exe: PathBuf,
     commit_channel: bool,
 }
 
 impl Updater {
-    /// Start checking in the background, if this copy was installed (the
-    /// uninstaller sits beside it). None otherwise.
+    /// Start checking in the background for a supported managed install.
     pub fn start(ctx: &eframe::egui::Context) -> Option<Self> {
+        let sha = option_env!("BETTERRUSTCORD_BUILD_SHA");
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let sha = sha.filter(|sha| valid_sha(sha))?;
+            Self::start_at(ctx, InstallTarget::Linux(linux::Managed::running()?),
+                env!("CARGO_PKG_VERSION").into(), Some(sha), FIRST_CHECK)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        Self::start_windows(ctx, sha)
+    }
+
+    // Keep this path type-checked on Linux too.
+    #[cfg_attr(all(target_os = "linux", target_arch = "x86_64"), allow(dead_code))]
+    fn start_windows(ctx: &eframe::egui::Context, sha: Option<&'static str>) -> Option<Self> {
         if !cfg!(windows) {
             return None;
         }
@@ -89,7 +171,6 @@ impl Updater {
         // acts as the installed copy at that version, checking right away,
         // so an update can be tried from start to end (it goes to the real
         // install, in %LOCALAPPDATA%\Programs\RustCord).
-        let sha = option_env!("BETTERRUSTCORD_BUILD_SHA");
         let pretend = sha.is_none().then(|| crate::diagnostics::dev_var("RUSTCORD_DEV_UPDATE_FROM").ok()).flatten();
         let dir = if pretend.is_some() {
             PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs").join("RustCord")
@@ -105,18 +186,22 @@ impl Updater {
         }
         let first = if pretend.is_some() { Duration::from_secs(5) } else { FIRST_CHECK };
         let version = pretend.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        Self::start_at(ctx, InstallTarget::Windows(dir), version, sha, first)
+    }
+
+    fn start_at(ctx: &eframe::egui::Context, target: InstallTarget, version: String, sha: Option<&'static str>, first: Duration) -> Option<Self> {
         let status = Arc::new(Mutex::new(Status::Idle));
         let (requests, wake) = std::sync::mpsc::channel();
-        let (shared, ctx, folder) = (status.clone(), ctx.clone(), dir.clone());
-        std::thread::Builder::new().name("updater".into()).spawn(move || run(&shared, &wake, &ctx, &folder, version, sha, first)).ok()?;
-        Some(Self { status, enabled: enabled(), requests, dir, commit_channel: sha.is_some() })
+        let (shared, ctx, exe) = (status.clone(), ctx.clone(), target.exe());
+        std::thread::Builder::new().name("updater".into()).spawn(move || run(&shared, &wake, &ctx, &target, version, sha, first)).ok()?;
+        Some(Self { status, enabled: enabled(), requests, exe, commit_channel: sha.is_some() })
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(initial: Status) -> (Self, Receiver<Request>) {
         let (requests, wake) = std::sync::mpsc::channel();
         let updater = Self { status: Arc::new(Mutex::new(initial)), enabled: false, requests,
-            dir: PathBuf::new(), commit_channel: true };
+            exe: PathBuf::new(), commit_channel: true };
         (updater, wake)
     }
 
@@ -175,13 +260,13 @@ impl Updater {
 
     /// The installed program (the new version, once one is ready).
     pub fn exe(&self) -> PathBuf {
-        self.dir.join(EXE)
+        self.exe.clone()
     }
 }
 
 /// The background thread: `installed` is the running version, and the first
 /// check comes after `first`.
-fn run(status: &Mutex<Status>, wake: &Receiver<Request>, ctx: &eframe::egui::Context, dir: &Path, mut installed: String, sha: Option<&str>, first: Duration) {
+fn run(status: &Mutex<Status>, wake: &Receiver<Request>, ctx: &eframe::egui::Context, target: &InstallTarget, mut installed: String, sha: Option<&str>, first: Duration) {
     let set = |s: Status| {
         if let Ok(mut current) = status.lock() {
             *current = s;
@@ -224,12 +309,12 @@ fn run(status: &Mutex<Status>, wake: &Receiver<Request>, ctx: &eframe::egui::Con
             } else if request.is_some() || !matches!(current, Status::Available { .. } | Status::InstallFailed(_)) {
                 set(Status::Checking);
             }
-            let result = runtime.block_on(commit_update(sha, chosen, async |url| github_json(&api, url).await, async |package: &Package| {
+            let result = runtime.block_on(commit_update(sha, chosen, target.platform(), async |url| github_json(&api, url).await, async |package: &Package| {
                 set(Status::Downloading { version: package.version.clone(), done: 0, total: package.exe.size });
-                let verified = download_package(&assets, package, &set).await?;
+                let verified = target.download(&assets, package, &set).await?;
                 set(Status::ConfirmingBuild);
                 Ok(verified)
-            }, |scratch, version| run_setup(scratch, dir, version, true, &set)));
+            }, |scratch, version| target.install(scratch, version, &set)));
             let outcome = result.unwrap_or_else(|e| {
                 log::warn!("updater: {e}");
                 if chosen.is_some() { Status::InstallFailed(e) } else { Status::Failed(e) }
@@ -243,6 +328,7 @@ fn run(status: &Mutex<Status>, wake: &Receiver<Request>, ctx: &eframe::egui::Con
         if matches!(request, Some(Request::Install(_))) {
             continue;
         }
+        let Some(dir) = target.legacy_dir() else { return };
         let ready = status.lock().ok().and_then(|s| if let Status::Ready(v) = &*s { Some(v.clone()) } else { None });
         set(Status::Checking);
         match runtime.block_on(update_version(&api, &assets, dir, &installed, &set)) {
@@ -269,7 +355,7 @@ async fn update_version(api: &reqwest::Client, assets: &reqwest::Client, dir: &P
         return Ok(None);
     }
     let package = package_for_version(&release, tag, version).ok_or_else(|| format!("RustCord {version} has no complete Windows installer"))?;
-    let scratch = download_package(assets, &package, set).await?;
+    let scratch = download_package(assets, &package, None, SETUP_EXE, set).await?;
     run_setup(scratch, dir, &package.version, false, set)?;
     Ok(Some(package.version))
 }
@@ -291,6 +377,7 @@ struct Package {
 async fn commit_update<T>(
     installed: &str,
     mut chosen: Option<&str>,
+    platform: Platform,
     get: impl AsyncFn(&str) -> Result<Option<Value>, String>,
     download: impl AsyncFn(&Package) -> Result<T, String>,
     install: impl FnOnce(T, &str) -> Result<(), String>,
@@ -309,7 +396,7 @@ async fn commit_update<T>(
         }
         let tag = format!("build-{sha}");
         let release = get(&format!("{API}/releases/tags/{tag}")).await?;
-        let Some(package) = release.and_then(|release| commit_package(&release, &tag)) else {
+        let Some(package) = release.and_then(|release| commit_package(&release, &tag, platform)) else {
             return Ok(Status::BuildPending(sha));
         };
         // Release target_commitish can be a branch name. CI publishes a direct
@@ -363,11 +450,24 @@ async fn github_json(client: &reqwest::Client, url: &str) -> Result<Option<Value
     serde_json::from_slice(&data).map(Some).map_err(|_| "GitHub returned invalid update metadata".into())
 }
 
-fn commit_package(release: &Value, tag: &str) -> Option<Package> {
+fn commit_package(release: &Value, tag: &str, platform: Platform) -> Option<Package> {
     if release["tag_name"] != tag || release["draft"].as_bool() != Some(false) || release["immutable"] != true
         || release["published_at"].as_str().filter(|s| !s.is_empty()).is_none() {
         return None;
     }
+    let package = match platform {
+        Platform::Windows => windows_commit_package(release, tag),
+        #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+        Platform::LinuxX64 => {
+            let sha = tag.strip_prefix("build-").filter(|sha| valid_sha(sha))?;
+            package_for_asset(release, tag, &format!("build {}", &sha[..12]), LINUX_ASSET)
+        }
+    }?;
+    // Both assets must carry a digest in the immutable release metadata.
+    (package.exe.digest.is_some() && package.checksum.digest.is_some()).then_some(package)
+}
+
+fn windows_commit_package(release: &Value, tag: &str) -> Option<Package> {
     let mut versions = release["assets"].as_array()?.iter().filter_map(|asset| {
         let name = asset["name"].as_str()?;
         let version = name.strip_prefix("RustCordSetup-")?.strip_suffix(".exe")?;
@@ -377,14 +477,15 @@ fn commit_package(release: &Value, tag: &str) -> Option<Package> {
     if versions.next().is_some() {
         return None;
     }
-    let package = package_for_version(release, tag, version)?;
-    // The commit publisher verifies both hashes and requires immutability.
-    // Require those same fields before offering to execute these assets.
-    (package.exe.digest.is_some() && package.checksum.digest.is_some()).then_some(package)
+    package_for_version(release, tag, version)
 }
 
 fn package_for_version(release: &Value, tag: &str, version: &str) -> Option<Package> {
     semver::Version::parse(version).ok()?;
+    package_for_asset(release, tag, version, &format!("RustCordSetup-{version}.exe"))
+}
+
+fn package_for_asset(release: &Value, tag: &str, version: &str, name: &str) -> Option<Package> {
     let asset = |name: &str, max_size: u64| {
         let mut matches = release["assets"].as_array()?.iter().filter(|a| a["name"] == name);
         let metadata = matches.next()?;
@@ -401,8 +502,7 @@ fn package_for_version(release: &Value, tag: &str, version: &str) -> Option<Pack
         };
         Some(Asset { url, size, digest })
     };
-    let name = format!("RustCordSetup-{version}.exe");
-    Some(Package { version: version.into(), exe: asset(&name, MAX_INSTALLER)?, checksum: asset(&format!("{name}.sha256"), MAX_CHECKSUM)? })
+    Some(Package { version: version.into(), exe: asset(name, MAX_INSTALLER)?, checksum: asset(&format!("{name}.sha256"), MAX_CHECKSUM)? })
 }
 
 fn allowed_asset_url(url: &reqwest::Url) -> bool {
@@ -448,25 +548,42 @@ async fn fetch_asset(client: &reqwest::Client, asset: &Asset) -> Result<reqwest:
 
 const SETUP_EXE: &str = "RustCordSetup.exe";
 
-async fn download_package(client: &reqwest::Client, package: &Package, set: &impl Fn(Status)) -> Result<tempfile::TempDir, String> {
-    let Package { version, exe, checksum } = package;
-    let sums = limited_body(fetch_asset(client, checksum).await?, checksum.size).await?;
-    if sums.len() as u64 != checksum.size || checksum.digest.as_ref().is_some_and(|digest| *digest != format!("{:x}", Sha256::digest(&sums))) {
+fn verify_checksum(sums: &[u8], checksum: &Asset, exe: &Asset) -> Result<String, String> {
+    if sums.len() as u64 != checksum.size || checksum.digest.as_ref().is_some_and(|digest| *digest != format!("{:x}", Sha256::digest(sums))) {
         return Err("The checksum file doesn't match the release".into());
     }
-    let expected = std::str::from_utf8(&sums).ok().and_then(|text| text.split_whitespace().next()).and_then(parse_hash)
+    let expected = std::str::from_utf8(sums).ok().and_then(|text| text.split_whitespace().next()).and_then(parse_hash)
         .ok_or("The installer checksum file is unreadable")?;
     if exe.digest.as_ref().is_some_and(|digest| *digest != expected) {
         return Err("The installer checksums in the release disagree".into());
     }
+    Ok(expected)
+}
 
-    // Use a freshly created directory in the Windows user profile, not a
-    // predictable executable filename in a possibly shared TEMP directory.
-    let profile = directories::BaseDirs::new()
-        .ok_or("Couldn't find the Windows user data directory")?;
+async fn download_package(client: &reqwest::Client, package: &Package, linux_dir: Option<&Path>, file_name: &str, set: &impl Fn(Status)) -> Result<tempfile::TempDir, String> {
+    let Package { version, exe, checksum } = package;
+    let sums = limited_body(fetch_asset(client, checksum).await?, checksum.size).await?;
+    let expected = verify_checksum(&sums, checksum, exe)?;
+
+    // A private staging directory: next to the Linux binary for an atomic
+    // rename, or in the Windows user profile as before (not shared TEMP).
+    let profile;
+    let staging = if let Some(dir) = linux_dir {
+        dir
+    } else {
+        profile = directories::BaseDirs::new().ok_or("Couldn't find the Windows user data directory")?;
+        profile.data_local_dir()
+    };
     let save_error = |e| format!("Couldn't save the download ({e})");
-    let scratch = tempfile::Builder::new().prefix("RustCordUpdate-").tempdir_in(profile.data_local_dir()).map_err(save_error)?;
-    let file = scratch.path().join(SETUP_EXE);
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("RustCordUpdate-");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if linux_dir.is_some() {
+        use std::os::unix::fs::PermissionsExt;
+        builder.prefix(".RustCordUpdate-").permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let scratch = builder.tempdir_in(staging).map_err(save_error)?;
+    let file = scratch.path().join(file_name);
     let mut out = std::fs::File::create_new(&file).map_err(save_error)?;
     let mut response = fetch_asset(client, exe).await?;
     let mut download = InstallerDownload::new(exe.size);
@@ -591,82 +708,136 @@ fn set_enabled(on: bool) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use linux::{enabled, set_enabled};
+
+#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
 fn enabled() -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
 fn set_enabled(_on: bool) {}
 
 #[cfg(test)]
 mod tests {
     use super::newer;
 
-    #[tokio::test]
-    async fn commit_check_never_downloads_and_a_click_cannot_install_a_different_tip() {
-        use super::{commit_update, Package, Status, API, DOWNLOADS};
+    #[test]
+    fn checksum_bytes_must_match_metadata_and_agree_with_the_payload_digest() {
+        use super::{verify_checksum, Asset};
+        use sha2::{Digest, Sha256};
+        let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let bytes = b"payload";
+        let hash = digest(bytes);
+        let sums = format!("{hash}  BetterRustCord-linux-x86_64\n");
+        let checksum = Asset { url: String::new(), size: sums.len() as u64, digest: Some(digest(sums.as_bytes())) };
+        let exe = Asset { url: String::new(), size: bytes.len() as u64, digest: Some(hash.clone()) };
+        assert_eq!(verify_checksum(sums.as_bytes(), &checksum, &exe), Ok(hash));
+        assert!(verify_checksum(&sums.as_bytes()[..sums.len() - 1], &checksum, &exe).is_err());
+        let mut modified = sums.into_bytes();
+        modified[0] = if modified[0] == b'0' { b'1' } else { b'0' };
+        assert!(verify_checksum(&modified, &checksum, &exe).is_err());
+        let checksum = Asset { digest: Some(digest(&modified)), ..checksum };
+        assert!(verify_checksum(&modified, &checksum, &exe).is_err());
+    }
+
+    #[test]
+    fn immutable_linux_build_uses_only_the_raw_platform_pair() {
+        use super::{commit_package, Platform, DOWNLOADS};
         use serde_json::json;
-        let installed = "a".repeat(40);
         let sha = "b".repeat(40);
-        let stale_click = "c".repeat(40);
-        let name = "RustCordSetup-0.4.43.exe";
-        let asset = |name, tag: &str| json!({
+        let tag = format!("build-{sha}");
+        let asset = |name: &str| json!({
             "name": name, "state": "uploaded", "size": 100,
             "digest": format!("sha256:{}", "d".repeat(64)),
             "browser_download_url": format!("{DOWNLOADS}{tag}/{name}")
         });
+        let name = "BetterRustCord-linux-x86_64";
         let sum = format!("{name}.sha256");
-        for (chosen, advance, next_ready) in [
-            (None, false, false), (Some(stale_click.as_str()), false, false),
-            (Some(sha.as_str()), true, false), (Some(sha.as_str()), true, true), (Some(sha.as_str()), false, false),
+        let mut release = json!({"tag_name": tag, "draft": false, "published_at": "2026-12-01T00:00:00Z",
+            "immutable": true, "assets": [asset(name), asset(&sum)]});
+        let package = commit_package(&release, &tag, Platform::LinuxX64).unwrap();
+        assert_eq!(package.exe.url, format!("{DOWNLOADS}{tag}/{name}"));
+        assert!(commit_package(&release, &tag, Platform::Windows).is_none());
+        for (field, value) in [("name", json!(format!("{name}.tar.gz"))), ("size", json!(0)),
+            ("digest", json!(null)), ("browser_download_url", json!("https://example.test/asset"))] {
+            let mut invalid = release.clone();
+            invalid["assets"][0][field] = value;
+            assert!(commit_package(&invalid, &tag, Platform::LinuxX64).is_none());
+        }
+        release["assets"].as_array_mut().unwrap().push(asset(&sum));
+        assert!(commit_package(&release, &tag, Platform::LinuxX64).is_none());
+    }
+
+    #[tokio::test]
+    async fn commit_check_never_downloads_and_a_click_cannot_install_a_different_tip() {
+        use super::{commit_update, Package, Platform, Status, API, DOWNLOADS};
+        use serde_json::json;
+        let installed = "a".repeat(40);
+        let sha = "b".repeat(40);
+        let stale_click = "c".repeat(40);
+        for (platform, name, display) in [
+            (Platform::Windows, "RustCordSetup-0.4.43.exe", "0.4.43"),
+            (Platform::LinuxX64, super::LINUX_ASSET, "build bbbbbbbbbbbb"),
         ] {
-            let calls = std::cell::Cell::new(0);
-            let downloaded = std::cell::Cell::new(false);
-            let status = commit_update(&installed, chosen, async |url: &str| {
-                let path = url.strip_prefix(API).unwrap();
-                let advanced = advance && downloaded.get();
-                let tip = if advanced { &stale_click } else { &sha };
-                let tag = format!("build-{tip}");
-                let value = if path == "/git/ref/heads/main" {
-                    json!({"ref": "refs/heads/main", "object": {"type": "commit", "sha": tip}})
-                } else if path == format!("/compare/{installed}...{tip}?per_page=1") {
-                    json!({"status": "ahead", "ahead_by": 1, "behind_by": 0,
-                        "base_commit": {"sha": installed}, "merge_base_commit": {"sha": installed}})
-                } else if path == format!("/releases/tags/{tag}") {
-                    if advanced && !next_ready {
-                        return Ok(None);
+            let asset = |name, tag: &str| json!({
+                "name": name, "state": "uploaded", "size": 100,
+                "digest": format!("sha256:{}", "d".repeat(64)),
+                "browser_download_url": format!("{DOWNLOADS}{tag}/{name}")
+            });
+            let sum = format!("{name}.sha256");
+            for (chosen, advance, next_ready) in [
+                (None, false, false), (Some(stale_click.as_str()), false, false),
+                (Some(sha.as_str()), true, false), (Some(sha.as_str()), true, true), (Some(sha.as_str()), false, false),
+            ] {
+                let calls = std::cell::Cell::new(0);
+                let downloaded = std::cell::Cell::new(false);
+                let status = commit_update(&installed, chosen, platform, async |url: &str| {
+                    let path = url.strip_prefix(API).unwrap();
+                    let advanced = advance && downloaded.get();
+                    let tip = if advanced { &stale_click } else { &sha };
+                    let tag = format!("build-{tip}");
+                    let value = if path == "/git/ref/heads/main" {
+                        json!({"ref": "refs/heads/main", "object": {"type": "commit", "sha": tip}})
+                    } else if path == format!("/compare/{installed}...{tip}?per_page=1") {
+                        json!({"status": "ahead", "ahead_by": 1, "behind_by": 0,
+                            "base_commit": {"sha": installed}, "merge_base_commit": {"sha": installed}})
+                    } else if path == format!("/releases/tags/{tag}") {
+                        if advanced && !next_ready {
+                            return Ok(None);
+                        }
+                        json!({"tag_name": tag, "draft": false, "published_at": "2026-12-01T00:00:00Z",
+                            "immutable": true, "assets": [asset(name, &tag), asset(sum.as_str(), &tag)]})
+                    } else if path == format!("/git/ref/tags/{tag}") {
+                        json!({"ref": format!("refs/tags/{tag}"), "object": {"type": "commit", "sha": tip}})
+                    } else {
+                        panic!("unexpected update endpoint: {path}");
+                    };
+                    Ok(Some(value))
+                }, async |package: &Package| {
+                    assert_eq!(package.version, display);
+                    assert!(!downloaded.replace(true));
+                    Ok(())
+                }, |(), _| {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                }).await.unwrap();
+                assert_eq!(downloaded.get(), chosen == Some(sha.as_str()));
+                if advance {
+                    assert_eq!(calls.get(), 0, "setup ran after main advanced during download");
+                    if next_ready {
+                        assert!(matches!(status, Status::Available { sha: found, .. } if found == stale_click));
+                    } else {
+                        assert!(matches!(status, Status::BuildPending(found) if found == stale_click));
                     }
-                    json!({"tag_name": tag, "draft": false, "published_at": "2026-12-01T00:00:00Z",
-                        "immutable": true, "assets": [asset(name, &tag), asset(sum.as_str(), &tag)]})
-                } else if path == format!("/git/ref/tags/{tag}") {
-                    json!({"ref": format!("refs/tags/{tag}"), "object": {"type": "commit", "sha": tip}})
+                } else if chosen == Some(sha.as_str()) {
+                    assert!(matches!(status, Status::RestartPending(_)));
+                    assert_eq!(calls.get(), 1);
                 } else {
-                    panic!("unexpected update endpoint: {path}");
-                };
-                Ok(Some(value))
-            }, async |package: &Package| {
-                assert_eq!(package.version, "0.4.43");
-                assert!(!downloaded.replace(true));
-                Ok(())
-            }, |(), _| {
-                calls.set(calls.get() + 1);
-                Ok(())
-            }).await.unwrap();
-            assert_eq!(downloaded.get(), chosen == Some(sha.as_str()));
-            if advance {
-                assert_eq!(calls.get(), 0, "setup ran after main advanced during download");
-                if next_ready {
-                    assert!(matches!(status, Status::Available { sha: found, .. } if found == stale_click));
-                } else {
-                    assert!(matches!(status, Status::BuildPending(found) if found == stale_click));
+                    assert!(matches!(status, Status::Available { sha: found, .. } if found == sha));
+                    assert_eq!(calls.get(), 0);
                 }
-            } else if chosen == Some(sha.as_str()) {
-                assert!(matches!(status, Status::RestartPending(_)));
-                assert_eq!(calls.get(), 1);
-            } else {
-                assert!(matches!(status, Status::Available { sha: found, .. } if found == sha));
-                assert_eq!(calls.get(), 0);
             }
         }
     }
@@ -698,7 +869,7 @@ mod tests {
 
     #[test]
     fn only_a_published_exact_tag_with_one_complete_windows_pair_is_ready() {
-        use super::{commit_package, DOWNLOADS};
+        use super::{commit_package, Platform, DOWNLOADS};
         use serde_json::json;
         let tag = format!("build-{}", "b".repeat(40));
         let name = "RustCordSetup-0.10.2.exe";
@@ -710,20 +881,20 @@ mod tests {
         let release = json!({"tag_name": tag, "draft": false, "prerelease": true,
             "published_at": "2026-12-01T00:00:00Z", "immutable": true,
             "assets": [asset(name, 1000, "uploaded"), asset(sum_name.as_str(), 90, "uploaded")]});
-        assert_eq!(commit_package(&release, &tag).unwrap().version, "0.10.2");
+        assert_eq!(commit_package(&release, &tag, Platform::Windows).unwrap().version, "0.10.2");
         for (field, value) in [("tag_name", json!("v0.10.2")), ("draft", json!(true)), ("immutable", json!(false)), ("published_at", json!(null)), ("assets", json!([]))] {
             let mut other = release.clone();
             other[field] = value;
-            assert!(commit_package(&other, &tag).is_none());
+            assert!(commit_package(&other, &tag, Platform::Windows).is_none());
         }
         for (field, value) in [("state", json!("starter")), ("size", json!(0)), ("digest", json!(null)), ("browser_download_url", json!("https://evil.invalid/setup.exe"))] {
             let mut other = release.clone();
             other["assets"][1][field] = value;
-            assert!(commit_package(&other, &tag).is_none());
+            assert!(commit_package(&other, &tag, Platform::Windows).is_none());
         }
         let mut duplicate = release.clone();
         duplicate["assets"].as_array_mut().unwrap().push(asset(name, 1000, "uploaded"));
-        assert!(commit_package(&duplicate, &tag).is_none());
+        assert!(commit_package(&duplicate, &tag, Platform::Windows).is_none());
     }
 
     #[test]

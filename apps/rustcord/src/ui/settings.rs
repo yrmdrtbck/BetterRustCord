@@ -3552,7 +3552,12 @@ impl RustCord {
         divider(ui, t);
         subheading(ui, t, "Updates");
         let Some(updater) = &mut self.updater else {
-            note(ui, t, "This copy of RustCord wasn't installed with RustCordSetup, so it doesn't update itself. New versions are on GitHub.");
+            let reason = if cfg!(target_os = "linux") {
+                "Only release builds of RustCord for x86-64 installed with install.sh can update themselves. New versions are on GitHub."
+            } else {
+                "This copy of RustCord wasn't installed with RustCordSetup, so it doesn't update itself. New versions are on GitHub."
+            };
+            note(ui, t, reason);
             if secondary_button(ui, t, "Open Releases").clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(crate::updater::RELEASES_PAGE));
             }
@@ -3596,8 +3601,10 @@ fn update_status(status: &crate::updater::Status, automatic: bool) -> (String, S
             let clock = if super::hour24() { at.format("%H:%M") } else { at.format("%-I:%M %p") };
             ("RustCord is up to date".into(), format!("Checked at {clock}."))
         }
+        Status::BuildPending(sha) if cfg!(target_os = "linux") => ("Linux build not ready yet".into(), format!("Main is at {}. A verified Linux executable isn’t available yet.", &sha[..12])),
         Status::BuildPending(sha) => ("Windows build not ready yet".into(), format!("Main is at {}. A verified Windows installer isn’t available yet.", &sha[..12])),
         Status::NotAhead => ("No newer main build".into(), "The current main commit isn’t a descendant of this build. RustCord won’t replace it automatically.".into()),
+        Status::Available { sha, .. } if cfg!(target_os = "linux") => ("BetterRustCord update available".into(), format!("Build {} is ready to download.", &sha[..12])),
         Status::Available { sha, version } => ("BetterRustCord update available".into(), format!("Build {} (RustCord {version}) is ready to download.", &sha[..12])),
         Status::Downloading { version, done, total } => (format!("Downloading RustCord {version}\u{2026}"), format!("{:.1} of {:.1} MB", mb(*done), mb(*total))),
         Status::Installing(version) => (format!("Installing RustCord {version}\u{2026}"), String::new()),

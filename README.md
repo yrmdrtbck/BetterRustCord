@@ -77,6 +77,13 @@ administrator rights needed.
 `./install.sh` (for your account only, no root). It adds RustCord to your app menu;
 `./install.sh --uninstall` removes it again.
 
+BetterRustCord x86-64 builds from the commit-release channel can also update from the green
+button. Install once with the updated `install.sh` to enable it (older installs have no marker).
+Portable copies and unstamped builds do not self-update. If the install uses `XDG_BIN_HOME`,
+launch RustCord with that same setting. The updater keeps one previous executable in the
+install directory. If a replacement won't start, rerun the installer for a known-good build,
+or restore it with `mv -fT -- .rustcord-previous rustcord` from the directory containing `rustcord`.
+
 - Needs a 64-bit distribution from 2022 or newer (Ubuntu 22.04+, Debian 12+, Fedora 36+, Arch…)
   with WebKitGTK 4.1 for the login page: `sudo apt install libwebkit2gtk-4.1-0` on Ubuntu/Debian,
   `sudo dnf install webkit2gtk4.1` on Fedora, `sudo pacman -S webkit2gtk-4.1` on Arch.
