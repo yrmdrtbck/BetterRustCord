@@ -5,7 +5,8 @@ publication disabled with a literal `false &&` guard on the `publish` job.
 That job also requires a non-deleted push to `yrmdrtbck/BetterRustCord`'s `main`,
 the event's exact `after` SHA, and the repository variable
 `BETTERRUSTCORD_WINDOWS_RELEASES` set to `true`. The legacy variable name now
-governs the combined release. With it unset, push runs skip both builds.
+governs publication of the combined release, not packaging. Pushes to the
+fork's `main` produce both packages even with publication disabled.
 
 For artifact-only testing, use **Actions → Windows and Linux commit build → Run
 workflow**, selecting a branch. GitHub requires the workflow on the default
@@ -14,6 +15,9 @@ repository variable and cannot publish even after the literal guard is removed.
 Download `commit-build-<full SHA>-<run attempt>` from the run's artifacts.
 The zip contains the four verified release files; after extracting, restore the
 Linux executable bit with `chmod +x BetterRustCord-linux-x86_64` if needed.
+For a first Linux install, download `linux-bootstrap-<full SHA>-<run attempt>`,
+check the tarball against the included SHA-256 sidecar, unpack it, and run
+`./install.sh`. It installs the same SHA-stamped binary with the managed marker.
 
 For user-facing discovery and the one-time manual install from an older client,
 see [BetterRustCord Windows commit builds](../../README.md#betterrustcord-windows-commit-builds).
